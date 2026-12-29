@@ -534,7 +534,8 @@ impl Song {
     /// A proof-read for an AI that cannot hear: things that usually sound wrong.
     pub fn check(&self) -> String {
         let bar = self.bar();
-        let place = |b: f64| format!("bar {} beat {}", ((b + EPS) / bar).floor() + 1.0, ((b % bar + 1.0) * 100.0).round() / 100.0);
+        // Played notes sit a hair early or late; name the beat they belong to.
+        let place = |b: f64| { let b = if (b * 4.0 - (b * 4.0).round()).abs() < 0.2 { (b * 4.0).round() / 4.0 } else { b }; format!("bar {} beat {}", ((b + EPS) / bar).floor() + 1.0, ((b % bar + 1.0) * 100.0).round() / 100.0) };
         let tracks: Vec<(&Track, Vec<Note>)> = self.tracks.iter().filter(|t| !t.mute && !is_drums(&t.instrument)).map(|t| (t, self.track_notes(&t.id))).collect();
         let (key, mut issues) = (parse_key(&self.key), vec![]);
         for (t, notes) in &tracks {

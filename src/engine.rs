@@ -40,7 +40,8 @@ impl Slots {
         }).collect();
         Plan {
             bpm: song.bpm, bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips,
-            master: (db(song.master.volume as f32), song.master.eq.clone(), song.master.comp.clone()),
+            // Tracks start at -6 dB to leave room for more; bring the finished mix back up. The limiter catches the rest.
+            master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone()),
         }
     }
     pub fn slot(&self, id: &str) -> Option<usize> { self.0.get(id).copied() }

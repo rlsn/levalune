@@ -1,5 +1,4 @@
 //! EQ, compressor, reverb, delay and the limiter on the master.
-use crate::bank::Rng;
 use crate::song::{Comp, Eq};
 use std::f32::consts::PI;
 
@@ -137,4 +136,3 @@ impl Limiter {
     }
 }
 
-pub fn seed() -> Rng { Rng(0x9E37_79B9) }

@@ -240,13 +240,14 @@ function braceDown(e) {
 }
 function zoom(f, at) { const sc = $('scroll'), x = at ?? (sc.clientWidth - HEAD) / 2, b = (sc.scrollLeft + x) / ppb; ppb = clamp(ppb * f, 4, 160); render(); sc.scrollLeft = b * ppb - x; }
 function clipTools() {
-  const c = clip && C(clip), n = $('tools'); n.hidden = !c; if (!c) return;
+  const c = clip && C(clip), n = $('tools'); n.hidden = !c || !!tab; if (!c) return;
   const b = (text, title, f) => el('button', { textContent: text, title, onclick: f });
   const kids = [b('Edit notes', 'Open the note editor (double-click)', () => { tab = 'notes'; render(); }), b('Duplicate', 'Ctrl+D', () => cmd('duplicate_clip', { clip })), b('Split', 'Cut at the playhead (Ctrl+E)', split), b('Tidy timing', 'Snap every note to the nearest 16th', () => cmd('update_clip', { clip, quantize: 0.25 }))];
   if (c.takes?.length) kids.push(b('‹', 'Previous take', () => cmd('update_clip', { clip, take: (c.take + c.takes.length - 1) % c.takes.length })), el('span', { textContent: `Take ${c.take + 1} of ${c.takes.length}` }), b('›', 'Next take', () => cmd('update_clip', { clip, take: (c.take + 1) % c.takes.length })));
   if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Ask Luna to write parts for this clip', () => { $('say').value = `Accompany "${c.name}" on ${T(c.track).name} with `; $('say').focus(); }));
   kids.push(b('Delete', 'Delete', () => cmd('delete_clip', { clip })));
-  n.replaceChildren(...kids);
+  if (!tab) n.replaceChildren(...kids);
+  return kids.slice(1);
 }
 function split() { const c = C(clip); if (!c) return; const at = Math.round(live.pos * 4) / 4; if (at > c.start && at < c.start + c.length) cmd('split_clip', { clip, at }); else toast('Move the playhead inside the clip first, then split.'); }
 
@@ -264,8 +265,8 @@ function roll(c) {
   const t = T(c.track), rows = rowsFor(t), drums = inst(t.instrument).drums, old = $('roll'), keep = old && rollFor === c.id ? [old.scrollLeft, old.scrollTop] : null;
   for (const n of c.notes) if (!rows.includes(n.p)) { rows.push(n.p); rows.sort((a, b) => b - a); }
   const at = new Map(rows.map((p, i) => [p, i])), W = c.loopLen * rppb, H = rows.length * ROW;
-  $('opts').replaceChildren(el('label', {}, 'Grid ', el('select', { onchange: (e) => { snap = +e.target.value; drawer(); } }, ...[[1, 'Beat'], [0.5, '8th'], [0.25, '16th'], [1 / 3, 'Triplet'], [0.125, '32nd']].map(([v, n]) => el('option', { value: v, textContent: n, selected: v === snap })))), el('span', { textContent: 'Double-click to add a note, right-click to remove one.' }));
-  const cells = el('div', { id: 'cells', style: { width: `${W}px`, height: `${H}px`, '--c': t.color } });
+  $('opts').replaceChildren(el('label', {}, 'Grid ', el('select', { onchange: (e) => { snap = +e.target.value; drawer(); } }, ...[[1, 'Beat'], [0.5, '8th'], [0.25, '16th'], [1 / 3, 'Triplet'], [0.125, '32nd']].map(([v, n]) => el('option', { value: v, textContent: n, selected: v === snap })))), ...clipTools().map((k) => { k.classList.add('plain'); return k; }));
+  const cells = el('div', { id: 'cells', title: 'Double-click to add a note. Right-click a note to remove it.', style: { width: `${W}px`, height: `${H}px`, '--c': t.color } });
   const sg = snap * rppb;
   cells.style.backgroundImage = `linear-gradient(90deg, #a9aec4 1px, transparent 1px), linear-gradient(90deg, #cdd1df 1px, transparent 1px)${sg > 7 ? ', linear-gradient(90deg, #dfe2ec 1px, transparent 1px)' : ''}, linear-gradient(#dcdfea 1px, transparent 1px)`;
   cells.style.backgroundSize = `${bar() * rppb}px 100%, ${rppb}px 100%${sg > 7 ? `, ${sg}px 100%` : ''}, 100% ${ROW}px`;
@@ -317,9 +318,9 @@ function desk(t) {
   $('opts').replaceChildren();
   const knob = (label, min, max, stepBy, value, show, set, key) => { const o = el('output', { textContent: show(value) }); return el('label', { className: 'knob' }, label, el('input', { type: 'range', min, max, step: stepBy, value, onpointerdown: hold, oninput: (e) => { o.textContent = show(+e.target.value); set(+e.target.value); }, ondblclick: (e) => { e.target.value = key; e.target.dispatchEvent(new Event('input')); }, title: 'Double-click to reset' }), o); };
   const dB = (x) => `${x > 0 ? '+' : ''}${(+x).toFixed(1)} dB`, pct = (x) => `${Math.round(x * 100)}%`, ms = (x) => `${Math.round(x * 1000)} ms`;
-  const eq = { ...target.eq }, comp = { ...target.comp }, curve = el('canvas', { width: 300, height: 92 });
+  const eq = { ...target.eq }, comp = { ...target.comp }, curve = el('canvas', { width: 256, height: 84 });
   const draw = () => {
-    const x = curve.getContext('2d'), W = 300, H = 92; x.clearRect(0, 0, W, H); x.strokeStyle = '#d5d8e4'; x.beginPath(); for (const f of [100, 1000, 10000]) { const p = Math.log(f / 20) / Math.log(1000) * W; x.moveTo(p, 0); x.lineTo(p, H); } x.moveTo(0, H / 2); x.lineTo(W, H / 2); x.stroke();
+    const x = curve.getContext('2d'), W = 256, H = 84; x.clearRect(0, 0, W, H); x.strokeStyle = '#d5d8e4'; x.beginPath(); for (const f of [100, 1000, 10000]) { const p = Math.log(f / 20) / Math.log(1000) * W; x.moveTo(p, 0); x.lineTo(p, H); } x.moveTo(0, H / 2); x.lineTo(W, H / 2); x.stroke();
     x.strokeStyle = eq.on ? '#262a4d' : '#a9aec4'; x.lineWidth = 2; x.beginPath();
     for (let i = 0; i <= W; i += 2) { const f = 20 * 1000 ** (i / W), g = eq.low / (1 + (f / 170) ** 2.4) + eq.high / (1 + (5200 / f) ** 2.4) + eq.mid * Math.exp(-((Math.log2(f / eq.midFreq)) ** 2) / 1.1); x.lineTo(i, H / 2 - g / 20 * H / 2); } x.stroke(); x.lineWidth = 1;
   };

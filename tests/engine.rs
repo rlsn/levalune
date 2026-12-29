@@ -34,7 +34,7 @@ fn tone(x: &[f32], f: f64) -> f64 {
             // Stacked synths are detuned on purpose, so their strongest pitch wanders by a few more cents.
             let slack = if matches!(id, "pad" | "strings" | "lead" | "pluck" | "synbass") { 20 } else { 5 };
             if cents.abs() > slack { bad.push(format!("{id} {p} is {cents} cents off")); }
-            if !(-28.0..=-12.0).contains(&level) { bad.push(format!("{id} {p} is at {level:.1} dB")); }
+            if !(-23.0..=-7.0).contains(&level) { bad.push(format!("{id} {p} is at {level:.1} dB")); }
             if !(0.02..0.9).contains(&peak) { bad.push(format!("{id} {p} peaks at {peak}")); }
         } }
     });

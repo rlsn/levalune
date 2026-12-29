@@ -41,6 +41,10 @@
     </div>
     <div id="tools" hidden></div>
   </section>
+  <section id="drawer" hidden>
+    <nav><button data-tab="notes">Notes</button><button data-tab="sound">Sound</button><span id="what"></span><div id="opts"></div><button id="shut" class="plain">Close</button></nav>
+    <div id="pane"></div>
+  </section>
   <aside id="chat" aria-label="Your bandmate">
     <div id="log" aria-live="polite"></div>
     <div id="ideas"></div>
@@ -50,10 +54,6 @@
     </form>
   </aside>
 </main>
-<section id="drawer" hidden>
-  <nav><button data-tab="notes">Notes</button><button data-tab="sound">Sound</button><span id="what"></span><div id="opts"></div><button id="shut" class="plain">Close</button></nav>
-  <div id="pane"></div>
-</section>
 <footer>
   <div id="live"></div>
   <div id="keys" aria-hidden="true"></div>
