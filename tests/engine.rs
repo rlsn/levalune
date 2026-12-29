@@ -1,4 +1,4 @@
-use luna::{bank, engine::*, instruments::*, song::*};
+use levalune::{bank, engine::*, instruments::*, song::*};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,7 +106,7 @@ fn onsets(x: &[f32]) -> Vec<usize> {
 
 /// Noise-like test signal through the cut filters: what is past the cut goes, what is inside stays.
 #[test] fn cut_filters_remove_what_is_past_them() {
-    use luna::{fx::EqFx, song::Eq};
+    use levalune::{fx::EqFx, song::Eq};
     let level = |eq: &Eq, f: f32| {
         let mut fx = EqFx::default();
         let mut b: Vec<[f32; 2]> = (0..48000).map(|n| [(n as f32 * f * std::f32::consts::TAU / 48000.0).sin(); 2]).collect();
@@ -120,7 +120,7 @@ fn onsets(x: &[f32]) -> Vec<usize> {
 /// BS.1770 defines a 997 Hz sine at 0 dBFS in one channel as -3.01 LUFS, so in both it is 0.
 #[test] fn loudness_matches_the_standard() {
     let s: Vec<f32> = (0..48000 * 3).flat_map(|n| [(n as f64 * 997.0 * std::f64::consts::TAU / 48000.0).sin() as f32 * 0.1; 2]).collect();
-    let m = luna::engine::measure(&s);
+    let m = levalune::engine::measure(&s);
     assert!((m.lufs + 20.0).abs() < 0.1 && (m.peak + 20.0).abs() < 0.1, "{} {}", m.lufs, m.peak);
     assert!(m.bands[1] > m.bands[0] + 10.0 && m.bands[1] > m.bands[2] + 10.0);
 }
@@ -166,7 +166,7 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     let mut spec = vec![];
     for (p, v) in [("A4", 60), ("A4", 110), ("A5", 100), ("E6", 100)] {
         let out = mono(&bounce(&one("trumpet", &format!("0 4 {p} {v} vib0")), 0.0));
-        let f = bank::hz(luna::theory::parse_pitch(p).unwrap() as f32) as f64;
+        let f = bank::hz(levalune::theory::parse_pitch(p).unwrap() as f32) as f64;
         let h: Vec<f64> = (1..=12).filter(|k| *k as f64 * f < 16000.0).map(|k| (0..8).map(|i| tone(&out[24000 + i * 3000..][..3000], f * k as f64)).sum()).collect(); // short windows, because the two detuned waves drift apart
         let top = h.iter().fold(0.0f64, |a, b| a.max(*b));
         println!("{p} {v:3}: {}", h.iter().map(|x| format!("{:.0}", 20.0 * (x / top).log10())).collect::<Vec<_>>().join(" "));

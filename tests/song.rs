@@ -1,4 +1,4 @@
-use luna::{midi, song::*, theory::*};
+use levalune::{midi, song::*, theory::*};
 use serde_json::{Value, json};
 
 fn run(s: &Song, steps: &[(&str, Value)]) -> Song { let mut s = s.clone(); for (n, a) in steps { s.run(n, a, By::User).unwrap_or_else(|e| panic!("{n}: {e}")); } s }

@@ -26,7 +26,7 @@ function toast(text) { $('toast').textContent = text; $('toast').classList.add('
 async function post(url, body) {
   const raw = body instanceof ArrayBuffer || body instanceof Blob;
   const r = await fetch(url, { method: 'POST', headers: raw ? {} : { 'content-type': 'application/json' }, body: raw ? body : JSON.stringify(body || {}) }).catch(() => null);
-  if (!r) { toast("Luna isn't answering. Close it and open it again."); return null; }
+  if (!r) { toast("Levalune isn't answering. Close it and open it again."); return null; }
   const v = await r.json().catch(() => ({}));
   if (!r.ok) { toast(v.error || 'That did not work.'); return null; }
   return v;
@@ -340,13 +340,13 @@ function clipTools() {
     const x = sel && barsOf(), last = sel && x.from_bar + x.bars - 1, names = sel?.tracks.map((t) => T(t).name), on = sel && (names.length === song.tracks.length && names.length > 1 ? 'every track' : names.length > 2 ? `${names.length} tracks` : names.join(' and '));
     const what = sel ? `${x.bars === 1 ? `Bar ${x.from_bar}` : `Bars ${x.from_bar} to ${last}`} on ${on}` : `${clips.size} blocks`;
     if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to }))] : []), b('Duplicate', 'Ctrl+D', duplicate), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
-      b('Ask your agent', 'Copy a request about just this', () => copy(sel ? `In Luna, take the bars I selected (${x.from_bar} to ${last} on ${names.join(', ')}) and ` : `In Luna, take the clips I selected (${[...clips].join(', ')}) and `)));
+      b('Ask your agent', 'Copy a request about just this', () => copy(sel ? `In Levalune, take the bars I selected (${x.from_bar} to ${last} on ${names.join(', ')}) and ` : `In Levalune, take the clips I selected (${[...clips].join(', ')}) and `)));
     if (!c) return [];
   }
   if (!c) return;
   const kids = [b('Edit notes', 'Open the note editor (double-click)', () => { tab = 'notes'; render(); }), b('Duplicate', 'Ctrl+D', () => cmd('duplicate_clip', { clip })), b('Split', 'Cut at the playhead (Ctrl+E)', split), b('Tidy timing', 'Snap every note to the nearest 16th', () => cmd('update_clip', { clip, quantize: 0.25 }))];
   if (c.takes?.length) kids.push(b('‹', 'Previous take', () => cmd('update_clip', { clip, take: (c.take + c.takes.length - 1) % c.takes.length })), el('span', { textContent: `Take ${c.take + 1} of ${c.takes.length}` }), b('›', 'Next take', () => cmd('update_clip', { clip, take: (c.take + 1) % c.takes.length })));
-  if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Copy a request for your agent about this clip', () => copy(`In Luna, write parts that accompany the clip "${c.name}" (${c.id}) on ${T(c.track).name}: `)));
+  if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Copy a request for your agent about this clip', () => copy(`In Levalune, write parts that accompany the clip "${c.name}" (${c.id}) on ${T(c.track).name}: `)));
   kids.push(b('Delete', 'Delete', () => cmd('delete_clip', { clip })));
   if (!tab && !sel && !many) n.replaceChildren(...kids);
   return kids.slice(1);
@@ -533,10 +533,10 @@ async function settingsMenu(anchor) {
   menu(anchor, el('h3', { className: 'settings', textContent: 'Recording' }), el('label', {}, 'Click while recording', el('input', { type: 'checkbox', checked: settings.metronome, onchange: set('metronome') })), pick('Count in', 'count_in', [[0, 'None'], [1, '1 bar'], [2, '2 bars']], settings.count_in, true), pick('Snap notes to', 'grid', [[0, 'Off, keep my timing'], [0.5, '8ths'], [0.25, '16ths'], [1 / 3, 'Triplets']], settings.grid, true),
     el('h3', { textContent: 'Humming' }), mics.length ? pick('Microphone', 'mic', [['', `Automatic (${mics.find((d) => d.best)?.name || 'none'})`], ...mics.map((d) => [d.id, d.name + (d.bluetooth ? ', phone quality' : '')])], settings.mic || '') : el('p', { textContent: 'No microphone found.' }), el('label', {}, 'Play the song while I hum (use headphones)', el('input', { type: 'checkbox', checked: settings.hum_song, onchange: set('hum_song') })),
     el('h3', { textContent: 'Sound output' }), pick('Play through', 'device', [['', 'Windows default'], ...devs.map((d) => [d.id, d.name])], settings.device || ''), el('label', {}, 'Let other apps play sound too', el('input', { type: 'checkbox', checked: settings.share_audio, onchange: set('share_audio') })),
-    el('p', { textContent: a.bluetooth ? `Bluetooth headphones play at least ${a.ms.toFixed(0)} ms late, which no setting can change. For playing live, use wired headphones or speakers.` : a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'Connect an agent' }), el('p', { textContent: 'Run its command once. After that it can work in Luna, even with the window closed.' }), ...ways());
+    el('p', { textContent: a.bluetooth ? `Bluetooth headphones play at least ${a.ms.toFixed(0)} ms late, which no setting can change. For playing live, use wired headphones or speakers.` : a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'Connect an agent' }), el('p', { textContent: 'Run its command once. After that it can work in Levalune, even with the window closed.' }), ...ways());
 }
 
-// ---- Agents talk to Luna from outside. The window only tells them what is selected, and tells people how to connect one.
+// ---- Agents talk to Levalune from outside. The window only tells them what is selected, and tells people how to connect one.
 async function copy(text, done = 'Copied. Paste it to your agent.') {
   try { await navigator.clipboard.writeText(text); }
   catch { const t = el('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
@@ -544,7 +544,7 @@ async function copy(text, done = 'Copied. Paste it to your agent.') {
 }
 function ways() {
   const exe = /\s/.test(S.cli) ? `"${S.cli}"` : S.cli, run = 'Copied. Run it in a terminal, then restart the agent.';
-  return [['Claude Code', `claude mcp add --scope user luna -- ${exe} mcp`, run], ['Codex', `codex mcp add luna -- ${exe} mcp`, run], ['Any other agent, tell it', `Work on my music in Luna by running the command ${exe}. Start with its "guide" and "help" commands.`]]
+  return [['Claude Code', `claude mcp add --scope user levalune -- ${exe} mcp`, run], ['Codex', `codex mcp add levalune -- ${exe} mcp`, run], ['Any other agent, tell it', `Work on my music in Levalune by running the command ${exe}. Start with its "guide" and "help" commands.`]]
     .map(([name, text, done]) => el('div', { className: 'way' }, el('b', { textContent: name }), el('button', { textContent: 'Copy', onclick: () => copy(text, done) }), el('code', { textContent: text })));
 }
 let told = '';

@@ -1,5 +1,5 @@
-//! The `luna` command. The window itself is `luna-app`, which this opens.
-use luna::{cli, link, mcp};
+//! The `levalune` command. The window itself is `levalune-app`, which this opens.
+use levalune::{cli, link, mcp};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -1,4 +1,4 @@
-# Lets Codex work on the song that is open in Luna. Codex reads this only in folders you trust.
-[mcp_servers.luna]
-command = "target/release/luna.exe"
+# Lets Codex work on the song that is open in Levalune. Codex reads this only in folders you trust.
+[mcp_servers.levalune]
+command = "target/release/levalune.exe"
 args = ["mcp"]

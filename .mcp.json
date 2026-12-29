@@ -1,5 +1,5 @@
 {
   "mcpServers": {
-    "luna": { "command": "target/release/luna.exe", "args": ["mcp"] }
+    "levalune": { "command": "target/release/levalune.exe", "args": ["mcp"] }
   }
 }

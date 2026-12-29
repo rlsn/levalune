@@ -1,4 +1,4 @@
-use luna::{bank, engine::*, fonts, song::*};
+use levalune::{bank, engine::*, fonts, song::*};
 use serde_json::json;
 
 const SR: f64 = 48000.0;
@@ -19,7 +19,7 @@ fn cents(x: &[f32], f: f64) -> f64 {
     let Some(pack) = fonts::packs().into_iter().find(|p| p.0 == fonts::WINDOWS) else { return };
     assert!(pack.2.len() > 200 && pack.2.iter().any(|i| i.id == "windows:0:40" && i.label == "Violin"));
     let list: Vec<usize> = (0..112).collect();
-    let rows = luna::listen::each(&list, |p| {
+    let rows = levalune::listen::each(&list, |p| {
         let (lo, hi) = if (32..40).contains(p) || *p == 58 { ("E2", 40) } else { ("C4", 60) };
         let out = play(&format!("windows:0:{p}"), &format!("0 3 {lo} 100"));
         let cut = &out[14400..38400];
@@ -60,7 +60,7 @@ fn soundfont() -> Vec<u8> {
     chunk(b"RIFF", body)
 }
 #[test] fn soundfonts_load_and_broken_ones_do_no_harm() {
-    let dir = std::env::temp_dir().join(format!("luna-test-sf-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("levalune-test-sf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let good = soundfont();
     let file = dir.join("My Pack.sf2");

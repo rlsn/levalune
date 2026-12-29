@@ -1,12 +1,12 @@
-use luna::app::{App, takes};
-use luna::engine::Played;
-use luna::song::By;
-use luna::{cli, mcp, tools};
+use levalune::app::{App, takes};
+use levalune::engine::Played;
+use levalune::song::By;
+use levalune::{cli, mcp, tools};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn ev(on: bool, p: u8, beat: f64) -> Played { Played { on, p, v: 90, beat } }
-fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_dir().join(format!("luna-test-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); (App::new(d.clone()), d) }
+fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_dir().join(format!("levalune-test-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); (App::new(d.clone()), d) }
 
 #[test] fn looped_recording_becomes_takes() {
     // Early on beat one, a normal note, one just before the loop point meant for the next downbeat, and one held at the end.
@@ -216,7 +216,7 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
 }
 /// A hummed tune, in real time against a running song, but with a made-up voice instead of a microphone.
 #[test] fn humming_lands_on_the_beat() {
-    use luna::hum::Ear;
+    use levalune::hum::Ear;
     use std::{sync::Mutex, time::{Duration, Instant}};
     let (a, dir) = app("hum");
     let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
@@ -229,6 +229,9 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     c("arm", json!({ "track": "t2" }));
     a.hum(None, ear.clone(), None).unwrap();
     // The singer starts on the first beat after a bar of clicks: 4 beats at 150 BPM are 1.6 s.
+    // The singer goes by the click, as people do, and a busy computer may start it late.
+    let asked = Instant::now();
+    while !a.shared.counting.load(std::sync::atomic::Ordering::Relaxed) { assert!(asked.elapsed() < Duration::from_secs(5), "no count-in"); std::thread::sleep(Duration::from_millis(1)); }
     let (began, rate) = (Instant::now(), 48000u32);
     let tune = [(60.0, 0.0, 0.9), (62.0, 1.0, 1.9), (64.0, 2.0, 2.9), (64.0, 3.0, 3.8), (67.0, 4.0, 6.0)];
     let mut phase = 0f64;
@@ -261,7 +264,7 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let alone = t("measure_mix", json!({ "start_bar": 5, "bars": 4 }));
     let one: f64 = alone.lines().find(|l| l.starts_with("Whole mix")).unwrap().split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!((one - whole(l[1])).abs() < 0.4, "{one} against {}", whole(l[1]));
-    if luna::fonts::instrument("windows:0:40").is_some() {
+    if levalune::fonts::instrument("windows:0:40").is_some() {
         assert!(t("sounds", json!({ "query": "violins" })).contains("windows:0:40 Violin") && t("sounds", json!({})).contains("Tenor Sax"));
         t("add_track", json!({ "instrument": "violin", "name": "Solo" }));
         assert_eq!(a.song().tracks[2].instrument, "windows:0:40");

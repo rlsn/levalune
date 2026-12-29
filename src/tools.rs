@@ -1,4 +1,4 @@
-//! What an agent can do in Luna. MCP and the `luna` command offer exactly the same list.
+//! What an agent can do in Levalune. MCP and the `levalune` command offer exactly the same list.
 use crate::app::App;
 use crate::fonts;
 use crate::instruments::{DRUMS, INSTRUMENTS};
@@ -24,12 +24,12 @@ pub fn all() -> Vec<Tool> {
     let tool = |name, about: &str, required: &[&str], properties: Value| Tool { name, about: about.into(), reads: matches!(name, "guide" | "get_song" | "check_song" | "measure_mix" | "wait_for_user" | "sounds"), schema: json!({ "type": "object", "additionalProperties": false, "required": required, "properties": properties }) };
     let list = INSTRUMENTS.iter().map(|i| format!("{}: {}", i.id, i.about)).collect::<Vec<_>>().join("\n");
     vec![
-        tool("guide", "How to work with the user in Luna and write music that sounds good there. Read it once before writing music.", &[], json!({})),
+        tool("guide", "How to work with the user in Levalune and write music that sounds good there. Read it once before writing music.", &[], json!({})),
         tool("get_song", "Reads the song that is open: tempo, key, sections, tracks, mix settings and every note, plus what the user has selected, what they recorded last and whether they are watching. Pass clip to read all notes of one long clip.", &[], json!({ "clip": text("Clip id.") })),
         tool("check_song", "Proof-reads the song for things that usually sound wrong: held semitone clashes, notes outside the key or the instrument's range, muddy low intervals. You cannot hear, so run it after writing pitched parts.", &[], json!({})),
         tool("measure_mix", "Listens to the mix for you and reports loudness, peak and the level of lows, mids and highs, for the whole mix and each track alone. Also warns about parts that may sound sharp and parts that are covered by others.", &[], json!({ "start_bar": num("Default 1."), "bars": num("Default and most: 32."), "by_section": flag("Report every section of the song in one go, to compare a verse with a chorus. Leave out start_bar and bars.") })),
         tool("sounds", "Finds recorded instruments: real violins, brass, saxophones, choirs, ethnic instruments, more pianos, guitars and drum kits. Returns ids to use as instrument in add_track or update_track. Without query it lists the main set. Recorded instruments suit acoustic parts; the built-in ones suit electronic parts.", &[], json!({ "query": text("Words such as violin, sax, brass or drum kit.") })),
-        tool("add_sounds", "Adds the instruments of a SoundFont (.sf2) file on this computer to Luna, for all songs.", &["path"], json!({ "path": text("The .sf2 file.") })),
+        tool("add_sounds", "Adds the instruments of a SoundFont (.sf2) file on this computer to Levalune, for all songs.", &["path"], json!({ "path": text("The .sf2 file.") })),
         tool("versions", "Saved versions of the open song. save keeps the song as it is now under a name. open switches to another version, even while playing, so the user can compare two; whatever was open is kept. Save one before you rework something the user liked.", &["action"], json!({ "action": { "type": "string", "enum": ["list", "save", "open"] }, "name": text("For save: a name that says what is different, such as \"Slower, no drums\"."), "id": text("For open: the version's id or name.") })),
         tool("edit_notes", "Changes only the notes that fit a rule, and leaves every other note exactly as it is. Use it instead of rewriting a clip. First say which notes (all given conditions must hold; none means every note), then what to do. Examples: vibrato on long notes {\"track\": \"Lead\", \"min_length\": 1, \"vib\": 35}; softer off-beats {\"track\": \"Hat\", \"position\": \"off_beat\", \"velocity\": -20}; a snare accent every bar {\"track\": \"Drums\", \"drums\": [\"snare\"], \"velocity\": 15}.", &[], json!({
             "track": text("Track id or name."), "tracks": names("Several tracks. Without track, tracks or clip: every track."), "clip": text("Only this clip."), "from_bar": num("First bar of the stretch."), "bars": num("Its length."),
@@ -60,19 +60,19 @@ pub fn all() -> Vec<Tool> {
         tool("set_sections", "Replaces the section markers shown above the timeline. Give a section its own key when the song changes key there; check_song then judges its notes by that key.", &["sections"], json!({ "sections": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["name", "start_bar", "bars"], "properties": { "name": text("Such as Verse or Chorus."), "start_bar": num(""), "bars": num(""), "key": text("Only if it differs from the song's key.") } } } })),
         tool("set_loop", "Sets which bars repeat during playback and recording.", &[], json!({ "on": flag("Default true."), "start_bar": num(""), "bars": num("Length.") })),
         tool("set_master", "Adjusts the whole mix. A limiter after it already stops clipping.", &[], json!({ "volume": num("dB, -60 to 6."), "eq": eq, "comp": comp })),
-        tool("transport", "Plays, stops, or starts recording the user's playing. record counts in, then records what the user plays on the given track; if the loop is on, every pass becomes a take. play and record open Luna's window if it is closed. Call it last, once everything they need to hear is written.", &["action"], json!({ "action": { "type": "string", "enum": ["play", "stop", "record"] }, "from_bar": num("For play. Defaults to the loop start or the user's cursor."), "track": text("For record: the track the user will play."), "count_in": { "type": "integer", "description": "For record: bars of clicks first, 0 to 4." } })),
+        tool("transport", "Plays, stops, or starts recording the user's playing. record counts in, then records what the user plays on the given track; if the loop is on, every pass becomes a take. play and record open Levalune's window if it is closed. Call it last, once everything they need to hear is written.", &["action"], json!({ "action": { "type": "string", "enum": ["play", "stop", "record"] }, "from_bar": num("For play. Defaults to the loop start or the user's cursor."), "track": text("For record: the track the user will play."), "count_in": { "type": "integer", "description": "For record: bars of clicks first, 0 to 4." } })),
         tool("wait_for_user", "Waits until the user finishes recording or changes something, then says what they did. Use it after starting a recording, or to take turns. Returns after the given time if nothing happens; call it again to keep waiting.", &[], json!({ "seconds": num("How long to wait, 1 to 50. Default 45.") })),
-        tool("open_window", "Shows Luna's window to the user. Everything except playing and recording works without it.", &[], json!({})),
+        tool("open_window", "Shows Levalune's window to the user. Everything except playing and recording works without it.", &[], json!({})),
         tool("undo", "Takes back your own last set of changes. It never undoes anything the user did.", &[], json!({})),
     ]
 }
 
-/// Makes sure somebody can see and hear Luna.
+/// Makes sure somebody can see and hear Levalune.
 fn show(app: &Arc<App>) -> Res<()> {
     if app.clients.load(Relaxed) > 0 { if let Some(w) = app.window.get() { w(); } return Ok(()); }
-    app.window.get().ok_or("Luna's window is not open, so nobody is there to see or play.")?();
+    app.window.get().ok_or("Levalune's window is not open, so nobody is there to see or play.")?();
     for _ in 0..150 { if app.clients.load(Relaxed) > 0 { return Ok(()); } std::thread::sleep(Duration::from_millis(100)); }
-    Err("Luna's window did not open. Ask the user to open Luna.".into())
+    Err("Levalune's window did not open. Ask the user to open Levalune.".into())
 }
 
 /// The bars to listen to, and the tracks that can be heard in them.
@@ -204,7 +204,7 @@ fn act(app: &Arc<App>, key: &str, group: &str, known: u64, name: &str, a: &Value
             _ => Err("action must be list, save or open.".into()),
         },
         "undo" => app.undo_own(key),
-        "open_window" => show(app).map(|_| "Luna is on screen.".into()),
+        "open_window" => show(app).map(|_| "Levalune is on screen.".into()),
         "wait_for_user" => Ok(match app.wait(known, Duration::from_secs_f64(a["seconds"].as_f64().unwrap_or(45.0).clamp(1.0, 50.0))) {
             Some(t) => { *heard = true; format!("The user is done. {t}") }
             None if app.recording() => "They are still recording. Call this again.".into(),

@@ -1,4 +1,4 @@
-//! One running Luna: the open song with its undo history, the engine, and everyone watching.
+//! One running Levalune: the open song with its undo history, the engine, and everyone watching.
 use crate::agents::Agents;
 use crate::audio::{self, Stream};
 use crate::engine::{Engine, Msg, Played, Shared, Slots, bounce, wav};
@@ -66,7 +66,7 @@ struct Inner { song: Song, file: String, undo: Vec<Step>, redo: Vec<Step>, slots
     selected: Selection, take: Option<String>, news: News,
     /// The version last saved or opened, and whether the undo history has changed since it was last written.
     version: Option<String>, past: bool,
-    /// Whether the window was last told that Luna is playing, and recording.
+    /// Whether the window was last told that Levalune is playing, and recording.
     told: (bool, bool) }
 
 /// Who changed what lately, so an agent can be told what happened behind its back. The user is "".
@@ -85,7 +85,7 @@ impl News {
 
 pub struct App {
     pub shared: Arc<Shared>, pub tx: broadcast::Sender<String>, pub clients: AtomicUsize, pub agents: Mutex<Agents>,
-    /// Opens the window, when this Luna is able to have one.
+    /// Opens the window, when this Levalune is able to have one.
     pub window: OnceLock<Box<dyn Fn() + Send + Sync>>, sound: AtomicBool, shown: AtomicBool,
     inner: Mutex<Inner>, opening: Mutex<()>, stream: Mutex<Option<Stream>>, audio_error: Mutex<String>, pub inputs: Mutex<Vec<String>>, dir: PathBuf,
 }
@@ -178,7 +178,7 @@ impl App {
             seen = Some(now);
         }
     }
-    /// A Luna working in the background has no sound until its window opens.
+    /// A Levalune working in the background has no sound until its window opens.
     pub fn wake(self: &Arc<Self>) { if !self.sound.swap(true, Relaxed) { self.open_audio(); } }
     pub fn opened(&self) { self.shown.store(true, Relaxed); }
     pub fn closed(&self) -> bool { !self.shown.load(Relaxed) }
@@ -220,7 +220,7 @@ impl App {
         let i = self.inner();
         let mut v = self.song_message(&i, None, None);
         v["settings"] = json!(i.settings); v["file"] = json!(i.file); v["audio"] = self.audio(); v["inputs"] = json!(*self.inputs.lock().unwrap());
-        v["pos"] = json!(self.shared.position()); v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "luna.exe" } else { "luna" }).display().to_string()).unwrap_or_default());
+        v["pos"] = json!(self.shared.position()); v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "levalune.exe" } else { "levalune" }).display().to_string()).unwrap_or_default());
         v["instruments"] = instruments();
         v["drums"] = crate::instruments::DRUMS.iter().map(|d| json!({ "name": d.0, "p": d.1 })).collect();
         v
@@ -278,7 +278,7 @@ impl App {
             "record" => self.record(a["track"].as_str(), a["count_in"].as_u64(), None),
             "hum" => {
                 // Only the person at the window may open their microphone.
-                if by != By::User { return Err("Only the user can start humming. Ask them to press Hum in Luna's window.".into()); }
+                if by != By::User { return Err("Only the user can start humming. Ask them to press Hum in Levalune's window.".into()); }
                 if self.recording() { return ok("Already recording."); }
                 let ear = Arc::<Mutex<Ear>>::default();
                 let e = ear.clone();
@@ -365,7 +365,7 @@ impl App {
         if let Some(mut h) = r.hum.take() {
             while let Some(m) = self.shared.marks.pop() { h.marks.push(m); }
             let (key, bpm, lost) = (theory::parse_key(&i.song.key), i.song.tempo().bpm(r.start), h.mic.as_ref().is_some_and(|m| m.lost.load(Relaxed)));
-            // Finding the notes can take a moment, and the rest of Luna should not wait for it.
+            // Finding the notes can take a moment, and the rest of Levalune should not wait for it.
             drop(i);
             let wireless = self.stream.lock().unwrap().as_ref().filter(|s| s.info.bluetooth).map(|s| s.stats.latency_frames.load(Relaxed) as f64 / s.info.sample_rate as f64);
             r.events = h.notes(key, bpm, wireless);
@@ -421,7 +421,7 @@ impl App {
         let i = self.inner();
         let at = |b: f64| (b / i.song.bar() + 1e-6).floor() + 1.0;
         let mut o = match (i.rec.is_some(), self.shared.playing.load(Relaxed)) { (true, _) => "The user is recording".to_string(), (_, true) => format!("Playing, at bar {}", at(self.shared.position())), _ => format!("Stopped, cursor at bar {}", at(i.cue)) };
-        if self.clients.load(Relaxed) == 0 { o += ". Luna's window is closed, so the user is not watching"; }
+        if self.clients.load(Relaxed) == 0 { o += ". Levalune's window is closed, so the user is not watching"; }
         let sel = &i.selected;
         if let Some(t) = sel.track.as_ref().and_then(|s| i.song.tracks.iter().find(|t| t.id == *s)) { o += &format!(". Selected track: {} \"{}\"", t.id, t.name); }
         let blocks: Vec<String> = i.song.clips.iter().filter(|c| sel.clips.contains(&c.id) || sel.clip.as_ref() == Some(&c.id)).map(|c| format!("{} \"{}\"", c.id, c.name)).collect();
@@ -488,7 +488,7 @@ impl App {
             Err(e) => self.tell(json!({ "t": "note", "text": format!("The song could not be saved: {e}") })),
         }
     }
-    /// Writes the undo history down, so it is still there after Luna closes.
+    /// Writes the undo history down, so it is still there after Levalune closes.
     pub fn keep_history(&self) {
         let (file, undo, redo) = {
             let mut i = self.inner();
@@ -498,7 +498,7 @@ impl App {
         };
         history::keep(&self.dir, &file, &undo, &redo);
     }
-    /// Everything that has to be on disk before Luna goes away.
+    /// Everything that has to be on disk before Levalune goes away.
     pub fn close(&self) { self.stop(); self.save(); self.keep_history(); }
 
     // ---- Versions

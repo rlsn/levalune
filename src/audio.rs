@@ -351,7 +351,7 @@ pub fn listen(device: Option<String>, echo: bool, mut hear: impl FnMut(&[f32], u
         if let Err(e) = run() {
             l.store(true, Relaxed);
             let _ = tx.send(Err(match e.code().0 as u32 {
-                0x80070005 => "Windows is not letting Luna use the microphone. In Windows Settings, under Privacy & security, Microphone, turn on access for desktop apps.".to_string(),
+                0x80070005 => "Windows is not letting Levalune use the microphone. In Windows Settings, under Privacy & security, Microphone, turn on access for desktop apps.".to_string(),
                 0x80070490 => "No microphone found. Plug one in and try again.".into(),
                 0x8889000a => "Another program is using the microphone by itself. Close it and try again.".into(),
                 _ => format!("The microphone could not be opened: {}", e.message()),

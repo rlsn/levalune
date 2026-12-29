@@ -1,4 +1,4 @@
-//! `luna mcp`: lets Claude Code, Codex and other agents work on the song that is open in Luna.
+//! `levalune mcp`: lets Claude Code, Codex and other agents work on the song that is open in Levalune.
 //! It speaks the Model Context Protocol on stdin/stdout and passes each call to the running app.
 use crate::{agents::friendly, link, tools};
 use serde_json::{Value, json};
@@ -6,12 +6,12 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const ABOUT: &str = "Luna is a MIDI studio on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. If Luna is closed, the first call opens it. Before writing music for the first time in a conversation, call guide. Start each request with get_song: it also says what the user has selected and recorded last. When it says bars are SELECTED, requests mean just those bars. Clips marked \"by the user\" are theirs: build around them. To change some notes and leave the rest, use edit_notes. You cannot hear, so run check_song after writing pitched parts and measure_mix when balancing.";
+const ABOUT: &str = "Levalune is a MIDI studio on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. If Levalune is closed, the first call opens it. Before writing music for the first time in a conversation, call guide. Start each request with get_song: it also says what the user has selected and recorded last. When it says bars are SELECTED, requests mean just those bars. Clips marked \"by the user\" are theirs: build around them. To change some notes and leave the rest, use edit_notes. You cannot hear, so run check_song after writing pitched parts and measure_mix when balancing.";
 
 pub fn answer(m: &Value, call: impl Fn(&str, &Value) -> Result<String, String>) -> Option<Value> {
     let id = m.get("id")?.clone();
     let result = match m["method"].as_str()? {
-        "initialize" => json!({ "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": { "tools": {} }, "serverInfo": { "name": "luna", "title": "Luna", "version": env!("CARGO_PKG_VERSION") }, "instructions": ABOUT }),
+        "initialize" => json!({ "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": { "tools": {} }, "serverInfo": { "name": "levalune", "title": "Levalune", "version": env!("CARGO_PKG_VERSION") }, "instructions": ABOUT }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools::all().into_iter().map(|t| json!({ "name": t.name, "description": t.about, "inputSchema": t.schema, "annotations": { "readOnlyHint": t.reads, "openWorldHint": false } })).collect::<Vec<_>>() }),
         "tools/call" => {
@@ -28,7 +28,7 @@ pub fn run() {
     let key = format!("mcp{}", std::process::id());
     let name = Arc::new(Mutex::new(String::new()));
     let (k, n) = (key.clone(), name.clone());
-    // Lets Luna show who is connected. It never opens Luna by itself; only a tool call does that.
+    // Lets Levalune show who is connected. It never opens Levalune by itself; only a tool call does that.
     std::thread::spawn(move || loop {
         let name = n.lock().unwrap().clone();
         if !name.is_empty() { let _ = link::post("/api/hello", &json!({ "key": k, "agent": name })); }

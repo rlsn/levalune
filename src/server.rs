@@ -26,7 +26,7 @@ macro_rules! asset { ($file:literal, $kind:literal) => { get(|| async {
     ([(header::CONTENT_TYPE, $kind), (header::CACHE_CONTROL, "no-store")], body)
 }) } }
 
-/// Web pages elsewhere must not be able to reach Luna through the browser.
+/// Web pages elsewhere must not be able to reach Levalune through the browser.
 async fn local_only(headers: HeaderMap, req: Request, next: Next) -> Response {
     let local = |h: &str| matches!(h.rsplit_once(':').map_or(h, |x| x.0), "127.0.0.1" | "localhost");
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(local);
@@ -35,7 +35,7 @@ async fn local_only(headers: HeaderMap, req: Request, next: Next) -> Response {
 }
 
 fn reply(r: Result<Value, String>) -> Response { match r { Ok(v) => Json(v).into_response(), Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response() } }
-async fn blocking(f: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Response { reply(tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err("Something went wrong inside Luna.".into()))) }
+async fn blocking(f: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Response { reply(tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err("Something went wrong inside Levalune.".into()))) }
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -68,6 +68,10 @@ pub fn router(app: Arc<App>) -> Router {
             }
             Json(json!({ "window": app.clients.load(Relaxed) > 0 }))
         }))
+        // For the installer: saves everything and closes, so its files can be replaced.
+        .route("/api/quit", post(|State(app): A| async move {
+            blocking(move || { app.close(); std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(200)); std::process::exit(0); }); Ok(json!({})) }).await
+        }))
         .route("/api/show", post(|State(app): A| async move { if let Some(w) = app.window.get() { w(); } Json(json!({})) }))
         .route("/api/import", post(|State(app): A, b: Bytes| async move { blocking(move || app.import(&b, By::User, None).map(|d| json!(d))).await }))
         .route("/api/export", post(|State(app): A, Json(b): Json<Value>| async move {
@@ -97,7 +101,7 @@ async fn sounds(State(app): A, Query(q): Query<std::collections::HashMap<String,
         while let Some(b) = s.next().await {
             let b = b.map_err(|_| "The file did not arrive whole.".to_string())?;
             size += b.len() as u64;
-            if size > 2 << 30 { return Err("That sound pack is too large. The most Luna can use is 2 GB.".to_string()); }
+            if size > 2 << 30 { return Err("That sound pack is too large. The most Levalune can use is 2 GB.".to_string()); }
             std::io::Write::write_all(&mut f, &b).map_err(|e| e.to_string())?;
         }
         Ok(())

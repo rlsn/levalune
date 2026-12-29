@@ -1,5 +1,5 @@
 //! Recorded instruments: the General MIDI set that comes with Windows, and any SoundFont (.sf2) the user adds.
-//! Packs stay loaded until Luna closes, so the audio thread can use them without locks or counting.
+//! Packs stay loaded until Levalune closes, so the audio thread can use them without locks or counting.
 use crate::instruments::Instrument;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -66,7 +66,7 @@ pub fn add(path: &Path) -> Result<String, String> {
     // Ids are split at colons and typed on command lines, so keep the name plain.
     let stem: String = path.file_stem().unwrap_or_default().to_string_lossy().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     if stem == WINDOWS { return Err("Give that file another name first: \"windows\" is taken by the set that comes with Windows.".into()); }
-    let list = list_sf2(path).filter(|l| !l.is_empty()).ok_or("That file is not a SoundFont Luna can read.")?;
+    let list = list_sf2(path).filter(|l| !l.is_empty()).ok_or("That file is not a SoundFont Levalune can read.")?;
     let label = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
     LIBRARY.write().unwrap().add(Pack { stem: stem.clone(), label, path: path.into(), list });
     Ok(stem)
@@ -74,7 +74,7 @@ pub fn add(path: &Path) -> Result<String, String> {
 /// How many instruments a SoundFont holds, without adding it.
 pub fn look(path: &Path) -> Result<usize, String> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sf2")) { return Err("Sound packs are SoundFont files, ending in .sf2.".into()); }
-    list_sf2(path).map(|l| l.len()).filter(|n| *n > 0).ok_or("That file is not a SoundFont Luna can read.".into())
+    list_sf2(path).map(|l| l.len()).filter(|n| *n > 0).ok_or("That file is not a SoundFont Levalune can read.".into())
 }
 pub fn family(i: &Instrument) -> &'static str { if i.drums { "Drum kits" } else { FAMILIES[(i.gm / 8) as usize & 15] } }
 /// The notes a real player of a General MIDI instrument could reach. Synths and oddities can do anything.

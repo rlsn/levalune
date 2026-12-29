@@ -1,21 +1,23 @@
 [package]
-name = "luna"
+name = "levalune"
 version = "0.1.0"
 edition = "2024"
-default-run = "luna"
+license = "MIT"
+repository = "https://github.com/rlsn/levalune"
+default-run = "levalune"
 description = "A MIDI studio where you play an idea and your AI agent fills in the rest."
 
 [lib]
-name = "luna"
+name = "levalune"
 path = "src/lib.rs"
 
 [[bin]]
-name = "luna"
+name = "levalune"
 path = "src/main.rs"
 
 [[bin]]
-name = "luna-app"
-path = "src/bin/luna-app.rs"
+name = "levalune-app"
+path = "src/bin/levalune-app.rs"
 
 [[bin]]
 name = "latency"
@@ -38,7 +40,11 @@ windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia",
   "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_Variant",
   "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_Security",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # The audio thread has a hard deadline, so optimise it even in debug builds.
 [profile.dev]

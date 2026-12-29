@@ -20,17 +20,17 @@ pub fn watch(app: Arc<App>) {
     std::thread::spawn(move || {
         let mut open: HashMap<String, MidiInputConnection<()>> = HashMap::new();
         loop {
-            if let Ok(scan) = MidiInput::new("Luna") {
+            if let Ok(scan) = MidiInput::new("Levalune") {
                 let ports: Vec<_> = scan.ports().into_iter().filter_map(|p| Some((scan.port_name(&p).ok()?, p))).collect();
                 let before = open.len();
                 open.retain(|n, _| ports.iter().any(|p| p.0 == *n));
                 let mut changed = open.len() != before;
                 for (name, port) in ports {
                     if open.contains_key(&name) { continue; }
-                    let Ok(mut input) = MidiInput::new("Luna") else { continue };
+                    let Ok(mut input) = MidiInput::new("Levalune") else { continue };
                     input.ignore(Ignore::All);
                     let a = app.clone();
-                    if let Ok(c) = input.connect(&port, "luna", move |_, m, _| handle(&a, m, Instant::now()), ()) { open.insert(name, c); changed = true; }
+                    if let Ok(c) = input.connect(&port, "levalune", move |_, m, _| handle(&a, m, Instant::now()), ()) { open.insert(name, c); changed = true; }
                 }
                 if changed {
                     let names: Vec<String> = open.keys().cloned().collect();

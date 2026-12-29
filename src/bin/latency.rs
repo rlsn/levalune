@@ -1,5 +1,5 @@
 //! Measures the playing delay on this PC. Plays silence.
-use luna::audio::{self, Mode, Render};
+use levalune::audio::{self, Mode, Render};
 use std::sync::atomic::Ordering::Relaxed;
 
 struct Silence;
