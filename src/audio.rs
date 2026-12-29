@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -14,6 +15,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::*;
 use windows::core::{GUID, HSTRING, Result, w};
 
@@ -70,14 +72,16 @@ fn device_id(d: &IMMDevice) -> String {
     unsafe { d.GetId().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).unwrap_or_default() }
 }
 
-pub fn devices() -> Vec<Device> {
+pub fn devices() -> Vec<Device> { list(eRender) }
+pub fn microphones() -> Vec<Device> { list(eCapture) }
+fn list(flow: EDataFlow) -> Vec<Device> {
     // Its own thread, so the caller's COM setup never matters.
-    std::thread::spawn(|| -> Result<Vec<Device>> {
+    std::thread::spawn(move || -> Result<Vec<Device>> {
         let _com = Com::new();
         unsafe {
             let e = enumerator()?;
-            let default = e.GetDefaultAudioEndpoint(eRender, eConsole).map(|d| device_id(&d)).unwrap_or_default();
-            let all = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let default = e.GetDefaultAudioEndpoint(flow, eConsole).map(|d| device_id(&d)).unwrap_or_default();
+            let all = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
             (0..all.GetCount()?).map(|i| { let d = all.Item(i)?; let id = device_id(&d); Ok(Device { default: id == default, name: device_name(&d), id }) }).collect()
         }
     }).join().ok().and_then(|r| r.ok()).unwrap_or_default()
@@ -277,6 +281,76 @@ pub fn open_best<R: Render>(device: Option<String>, share: bool, make: impl Fn()
         }
     }
     Err(last)
+}
+
+/// An open microphone. Dropping it closes the microphone.
+pub struct Mic { pub name: String, pub lost: Arc<AtomicBool>, stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> }
+impl Drop for Mic { fn drop(&mut self) { self.stop.store(true, Relaxed); if let Some(t) = self.thread.take() { let _ = t.join(); } } }
+
+/// Hands on what a microphone hears as mono samples, with the rate and the moment the first of them was recorded.
+/// `echo` listens to what an output device plays instead, which lets tests run without anyone's microphone.
+pub fn listen(device: Option<String>, echo: bool, mut hear: impl FnMut(&[f32], u32, Instant) + Send + 'static) -> std::result::Result<Mic, String> {
+    let (lost, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (l, q) = (lost.clone(), stop.clone());
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::Builder::new().name("microphone".into()).spawn(move || {
+        let _com = Com::new();
+        let mut run = || -> Result<()> { unsafe {
+            let e = enumerator()?;
+            let d = match device.as_deref().and_then(|id| e.GetDevice(&HSTRING::from(id)).ok()) { Some(d) => d, None => e.GetDefaultAudioEndpoint(if echo { eRender } else { eCapture }, eConsole)? };
+            let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+            let mix = client.GetMixFormat()?;
+            let f = *mix;
+            let (rate, channels, bits, tag) = (f.nSamplesPerSec, f.nChannels.max(1) as usize, f.wBitsPerSample, f.wFormatTag);
+            let sub = if tag as u32 == WAVE_FORMAT_EXTENSIBLE { std::ptr::read_unaligned(std::ptr::addr_of!((*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat)) } else { GUID::zeroed() };
+            let float = tag == 3 || sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+            let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, if echo { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 }, 2_000_000, 0, mix, None);
+            CoTaskMemFree(Some(mix as _));
+            opened?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            let _ = tx.send(Ok(device_name(&d)));
+            // Windows stamps each packet with its own clock; read both clocks together to translate.
+            let mut hz = 0i64;
+            QueryPerformanceFrequency(&mut hz)?;
+            let when = |stamp: u64| { let mut t = 0i64; let now = Instant::now(); let _ = QueryPerformanceCounter(&mut t); now.checked_sub(std::time::Duration::from_nanos(((t as i128 * 10_000_000 / hz as i128) as i64 - stamp as i64).max(0) as u64 * 100)).unwrap_or(now) };
+            let mut mono = vec![];
+            while !q.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                while capture.GetNextPacketSize()? > 0 {
+                    let (mut data, mut frames, mut flags, mut stamp) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp))?;
+                    mono.clear();
+                    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                    for i in 0..frames as usize {
+                        let mut x = 0.0;
+                        if !silent { for c in 0..channels { let at = i * channels + c; x += match (float, bits) {
+                            (true, _) => (data as *const f32).add(at).read_unaligned(),
+                            (_, 32) => (data as *const i32).add(at).read_unaligned() as f32 / 2147483648.0,
+                            (_, 24) => { let b = data.add(at * 3); i32::from_le_bytes([0, *b, *b.add(1), *b.add(2)]) as f32 / 2147483648.0 }
+                            _ => (data as *const i16).add(at).read_unaligned() as f32 / 32768.0,
+                        }; } }
+                        mono.push(x / channels as f32);
+                    }
+                    capture.ReleaseBuffer(frames)?;
+                    hear(&mono, rate, if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 { Instant::now() } else { when(stamp) });
+                }
+            }
+            let _ = client.Stop();
+            Ok(())
+        } };
+        if let Err(e) = run() {
+            l.store(true, Relaxed);
+            let _ = tx.send(Err(match e.code().0 as u32 {
+                0x80070005 => "Windows is not letting Luna use the microphone. In Windows Settings, under Privacy & security, Microphone, turn on access for desktop apps.".to_string(),
+                0x80070490 => "No microphone found. Plug one in and try again.".into(),
+                0x8889000a => "Another program is using the microphone by itself. Close it and try again.".into(),
+                _ => format!("The microphone could not be opened: {}", e.message()),
+            }));
+        }
+    }).map_err(|e| e.to_string())?;
+    let name = rx.recv().map_err(|_| "The microphone did not answer.".to_string())??;
+    Ok(Mic { name, lost, stop, thread: Some(thread) })
 }
 
 /// Runs the engine in real time without a sound device, for testing.

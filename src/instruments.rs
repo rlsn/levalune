@@ -25,9 +25,17 @@ pub const DRUMS: &[(&str, u8)] = &[
     ("hightom", 48), ("crash", 49), ("ride", 51), ("tambourine", 54), ("cowbell", 56), ("shaker", 70),
 ];
 
-pub fn instrument(id: &str) -> Option<&'static Instrument> { INSTRUMENTS.iter().find(|x| x.id == id) }
-pub fn index(id: &str) -> usize { INSTRUMENTS.iter().position(|x| x.id == id).unwrap_or(0) }
-pub fn is_drums(id: &str) -> bool { instrument(id).is_some_and(|x| x.drums) }
+/// Finds a built-in instrument, or one from a sound pack.
+pub fn instrument(id: &str) -> Option<&'static Instrument> { INSTRUMENTS.iter().find(|x| x.id == id).or_else(|| crate::fonts::instrument(id)) }
+/// Turns what somebody wrote into an instrument's id: the id itself, or a recorded instrument's name such as "Violin".
+pub fn find_instrument(name: &str) -> String {
+    let t = name.trim();
+    if instrument(t).is_some() { return t.into(); }
+    crate::fonts::packs().into_iter().flat_map(|p| p.2).find(|i| i.label.eq_ignore_ascii_case(t)).map_or(t.into(), |i| i.id.into())
+}
+/// The same for a saved song, whose sound pack may not be on this computer.
+pub fn instrument_or_missing(id: &str) -> &'static Instrument { instrument(id).or_else(|| crate::fonts::missing(id)).unwrap_or(&INSTRUMENTS[0]) }
+pub fn is_drums(id: &str) -> bool { instrument(id).map_or(id.contains(":128:"), |x| x.drums) }
 pub fn drum_pitch(name: &str) -> Option<u8> { DRUMS.iter().find(|d| d.0 == name).map(|d| d.1) }
 pub fn drum_name(p: u8) -> Option<&'static str> { DRUMS.iter().find(|d| d.1 == p).map(|d| d.0) }
 

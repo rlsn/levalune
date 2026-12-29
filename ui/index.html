@@ -11,12 +11,14 @@
   <div class="group">
     <button id="songs" class="plain" title="Your songs">Songs</button>
     <input id="title" aria-label="Song title" maxlength="80" spellcheck="false">
+    <button id="versions" class="plain" title="Save this song as a version, or switch to another one">Versions</button>
   </div>
   <div class="group transport">
     <button id="play" title="Play or stop (Space)" aria-label="Play">
       <svg viewBox="-26 -26 52 52" aria-hidden="true"><circle r="24" class="dark"/><path id="phase" class="lit"/><path id="icon" class="icon"/></svg>
     </button>
     <button id="rec" title="Record what you play on the selected track (R)" aria-label="Record"><i></i></button>
+    <button id="hum" title="Hum a tune and Luna writes it down as notes">Hum</button>
     <button id="loop" class="toggle" title="Repeat the marked bars (Q)">Loop</button>
     <output id="where" title="Bar and beat">1.1</output>
     <label class="field">Tempo<input id="bpm" type="number" min="30" max="260" step="1"></label>
@@ -54,6 +56,7 @@
 <div id="menu" popover></div>
 <div id="toast" role="status"></div>
 <input id="file" type="file" accept=".mid,.midi,audio/midi" hidden>
+<input id="pack" type="file" accept=".sf2" hidden>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

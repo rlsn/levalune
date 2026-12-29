@@ -1,5 +1,6 @@
 //! What an agent can do in Luna. MCP and the `luna` command offer exactly the same list.
 use crate::app::App;
+use crate::fonts;
 use crate::instruments::{DRUMS, INSTRUMENTS};
 use crate::{engine, listen};
 use crate::song::{By, Res, Song, Track};
@@ -17,15 +18,26 @@ pub fn all() -> Vec<Tool> {
     let flag = |d: &str| json!({ "type": "boolean", "description": d });
     let eq = json!({ "type": "object", "description": "Gains in dB, -18 to 18, and cut filters in Hz.", "additionalProperties": false, "properties": { "low": num("Shelf at 120 Hz."), "mid": num("Bell."), "mid_freq": num("Centre of the bell in Hz."), "high": num("Shelf at 7 kHz."), "low_cut": num("Removes everything below this many Hz, 20 (off) to 2000."), "high_cut": num("Removes everything above this many Hz, 200 to 20000 (off).") , "on": flag("false bypasses the EQ.") } });
     let comp = json!({ "type": "object", "description": "Compressor. Setting it turns it on; on=false bypasses it.", "additionalProperties": false, "properties": { "on": flag(""), "threshold": num("dB, -60 to 0."), "ratio": num("1 to 20."), "attack": num("Seconds."), "release": num("Seconds."), "makeup": num("dB, 0 to 18.") } });
-    let instruments = json!({ "type": "string", "enum": INSTRUMENTS.iter().map(|i| i.id).collect::<Vec<_>>() });
+    let instruments = text("A built-in instrument's id, or the id or name of a recorded one from the sounds tool, such as Violin.");
+    let names = |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
     let lanes: serde_json::Map<String, Value> = DRUMS.iter().map(|d| (d.0.to_string(), json!({ "type": "string" }))).collect();
-    let tool = |name, about: &str, required: &[&str], properties: Value| Tool { name, about: about.into(), reads: matches!(name, "guide" | "get_song" | "check_song" | "measure_mix" | "wait_for_user"), schema: json!({ "type": "object", "additionalProperties": false, "required": required, "properties": properties }) };
+    let tool = |name, about: &str, required: &[&str], properties: Value| Tool { name, about: about.into(), reads: matches!(name, "guide" | "get_song" | "check_song" | "measure_mix" | "wait_for_user" | "sounds"), schema: json!({ "type": "object", "additionalProperties": false, "required": required, "properties": properties }) };
     let list = INSTRUMENTS.iter().map(|i| format!("{}: {}", i.id, i.about)).collect::<Vec<_>>().join("\n");
     vec![
         tool("guide", "How to work with the user in Luna and write music that sounds good there. Read it once before writing music.", &[], json!({})),
         tool("get_song", "Reads the song that is open: tempo, key, sections, tracks, mix settings and every note, plus what the user has selected, what they recorded last and whether they are watching. Pass clip to read all notes of one long clip.", &[], json!({ "clip": text("Clip id.") })),
         tool("check_song", "Proof-reads the song for things that usually sound wrong: held semitone clashes, notes outside the key or the instrument's range, muddy low intervals. You cannot hear, so run it after writing pitched parts.", &[], json!({})),
-        tool("measure_mix", "Listens to the mix for you and reports loudness, peak and the level of lows, mids and highs, for the whole mix and each track alone. Also warns about parts that may sound sharp and parts that are covered by others.", &[], json!({ "start_bar": num("Default 1."), "bars": num("Default and most: 32.") })),
+        tool("measure_mix", "Listens to the mix for you and reports loudness, peak and the level of lows, mids and highs, for the whole mix and each track alone. Also warns about parts that may sound sharp and parts that are covered by others.", &[], json!({ "start_bar": num("Default 1."), "bars": num("Default and most: 32."), "by_section": flag("Report every section of the song in one go, to compare a verse with a chorus. Leave out start_bar and bars.") })),
+        tool("sounds", "Finds recorded instruments: real violins, brass, saxophones, choirs, ethnic instruments, more pianos, guitars and drum kits. Returns ids to use as instrument in add_track or update_track. Without query it lists the main set. Recorded instruments suit acoustic parts; the built-in ones suit electronic parts.", &[], json!({ "query": text("Words such as violin, sax, brass or drum kit.") })),
+        tool("add_sounds", "Adds the instruments of a SoundFont (.sf2) file on this computer to Luna, for all songs.", &["path"], json!({ "path": text("The .sf2 file.") })),
+        tool("versions", "Saved versions of the open song. save keeps the song as it is now under a name. open switches to another version, even while playing, so the user can compare two; whatever was open is kept. Save one before you rework something the user liked.", &["action"], json!({ "action": { "type": "string", "enum": ["list", "save", "open"] }, "name": text("For save: a name that says what is different, such as \"Slower, no drums\"."), "id": text("For open: the version's id or name.") })),
+        tool("edit_notes", "Changes only the notes that fit a rule, and leaves every other note exactly as it is. Use it instead of rewriting a clip. First say which notes (all given conditions must hold; none means every note), then what to do. Examples: vibrato on long notes {\"track\": \"Lead\", \"min_length\": 1, \"vib\": 35}; softer off-beats {\"track\": \"Hat\", \"position\": \"off_beat\", \"velocity\": -20}; a snare accent every bar {\"track\": \"Drums\", \"drums\": [\"snare\"], \"velocity\": 15}.", &[], json!({
+            "track": text("Track id or name."), "tracks": names("Several tracks. Without track, tracks or clip: every track."), "clip": text("Only this clip."), "from_bar": num("First bar of the stretch."), "bars": num("Its length."),
+            "position": { "type": "string", "enum": ["bar_start", "on_beat", "and", "off_beat"], "description": "bar_start: the first beat of a bar. on_beat: on any beat. and: halfway between beats. off_beat: anywhere except on a beat." },
+            "min_length": num("In beats."), "max_length": num("In beats."), "low": text("Lowest pitch, such as C4."), "high": text("Highest pitch."), "min_velocity": num(""), "max_velocity": num(""), "drums": names("Only these drums, by name."),
+            "velocity": num("Add this much, such as -15."), "velocity_scale": num("Multiply, such as 0.8."), "transpose": { "type": "integer", "description": "Semitones." }, "length": num("New length in beats."), "length_scale": num("Multiply lengths: 0.5 for short and detached."), "shift": num("Move by this many beats; 0.02 is a little late."), "humanize": num("0 to 1."),
+            "in": num("Slide up into the note from this many semitones away, such as -2. 0 removes it."), "out": num("Fall away at the end, such as -5."), "vib": num("Vibrato in cents, such as 35. 0 for none."), "plain": flag("Remove slides and vibrato."), "delete": flag("Delete these notes.") })),
+        tool("clear_bars", "Empties a stretch of bars on some or all tracks. Clips that reach outside it keep the rest.", &["from_bar", "bars"], json!({ "from_bar": num(""), "bars": num("Length."), "tracks": names("Only these. Default: all tracks.") })),
         tool("balance", "Sets faders by loudness, so you can say how much louder one part should be than another. levels gives each track's loudness relative to the reference track, in LU: {\"Lead\": 3, \"Pad\": -8} puts the lead 3 above the reference and the pad 8 below. The reference keeps its fader.", &["reference", "levels"], json!({ "reference": text("Track id or name."), "levels": { "type": "object", "description": "Track id or name to LU.", "additionalProperties": { "type": "number" } }, "start_bar": num("Where to listen. Default 1; pick bars where all of them play."), "bars": num("Default and most: 32.") })),
         tool("batch", "Makes many changes in one call: all of them or, if one fails, none. Much faster than separate calls when you know what you want to write. Steps run in order, and a later step can use the name of a track or clip made by an earlier one. Example: [{\"tool\": \"add_track\", \"args\": {\"instrument\": \"bass\", \"name\": \"Bass\"}}, {\"tool\": \"write_clip\", \"args\": {\"track\": \"Bass\", \"start_bar\": 1, \"bars\": 1, \"notes\": \"0 1 A1 95\"}}].", &["steps"], json!({ "steps": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["tool", "args"], "properties": { "tool": { "type": "string", "enum": crate::song::EDITS }, "args": { "type": "object", "description": "That tool's own arguments." } } } } })),
         tool("copy_section", "Copies everything in a range of bars to another place: clips, volume and filter changes, and the section marker. transpose moves pitched parts up or down, for a key change. Drums stay as they are.", &["from_bar", "bars", "to_bar"], json!({ "from_bar": num(""), "bars": num("Length."), "to_bar": num(""), "times": { "type": "integer", "description": "Copies back to back. Default 1." }, "transpose": { "type": "integer", "description": "Semitones." }, "tracks": { "type": "array", "items": { "type": "string" }, "description": "Only these. Default: all tracks." }, "replace": flag("Replace what is already there. Default false, which refuses."), "name": text("Name for the new section.") })),
@@ -72,6 +84,7 @@ fn range<'a>(song: &'a Song, a: &Value) -> Res<(f64, f64, Vec<&'a Track>)> {
     Ok((from, to, song.tracks.iter().filter(|t| !t.mute && song.clips.iter().any(|c| c.track == t.id && c.start < to && c.start + c.length > from)).collect()))
 }
 fn mix(song: &Song, a: &Value) -> Res<String> {
+    if a["by_section"] == true { return sections(song); }
     let (bar, (from, to, tracks)) = (song.bar(), range(song, a)?);
     let line = |name: String, m: &engine::Measure| if m.lufs < -69.0 { format!("{name}: silent here") } else { format!("{name}: {:.1} LUFS, peak {:.1} dB, low {:.0}, mid {:.0}, high {:.0} dB", m.lufs, m.peak, m.bands[0], m.bands[1], m.bands[2]) };
     let (whole, heard) = std::thread::scope(|s| { let w = s.spawn(|| engine::measure(&engine::bounce_part(song, from, to, 0.5))); (w.join().unwrap(), listen::tracks(song, &tracks, from, to)) });
@@ -82,6 +95,55 @@ fn mix(song: &Song, a: &Value) -> Res<String> {
     let bar_at = |secs: f64| { let mut b = from; while b < to && tempo.seconds(from, b + 0.5) <= secs { b += 0.5; } b / bar + 1.0 };
     o.extend(listen::warnings(&heard, bar_at).iter().map(|w| format!("- {w}")));
     Ok(o.join("\n"))
+}
+/// Every section side by side: one line each for how loud it is and how loud its parts are.
+fn sections(song: &Song) -> Res<String> {
+    let (bar, end) = (song.bar(), song.end());
+    let mut list: Vec<(String, f64, f64)> = song.sections.iter().filter(|s| s.start < end).map(|s| (s.name.clone(), s.start, (s.start + s.length).min(end))).collect();
+    // Without markers, eight bars at a time.
+    if list.is_empty() { let step = bar * 8.0; list = (0..(end / step).ceil() as usize).map(|i| ("Part".into(), i as f64 * step, ((i + 1) as f64 * step).min(end))).collect(); }
+    if list.is_empty() { return Err("There is nothing to measure yet.".into()); }
+    if list.iter().map(|s| s.2).fold(0.0, f64::max) > 400.0 * bar { return Err("This song is too long to measure in one go. Use start_bar and bars.".into()); }
+    let spans: Vec<(f64, f64)> = list.iter().map(|s| (s.1, s.2)).collect();
+    let (from, to) = spans.iter().fold((f64::MAX, 0f64), |a, s| (a.0.min(s.0), a.1.max(s.1)));
+    let tracks: Vec<&Track> = song.tracks.iter().filter(|t| !t.mute && song.clips.iter().any(|c| c.track == t.id)).collect();
+    let (whole, heard) = std::thread::scope(|s| {
+        let w = s.spawn(|| { let audio = engine::bounce_part(song, from, to, 0.5); listen::cut(song, &audio, from, &spans).into_iter().map(engine::measure).collect::<Vec<_>>() });
+        let h = listen::parts(song, &tracks, &spans);
+        (w.join().unwrap(), h)
+    });
+    let tempo = song.tempo();
+    let mut o = vec!["Loudness in LUFS, section by section. Tracks are measured alone.".to_string()];
+    for (((name, a, b), w), h) in list.iter().zip(&whole).zip(&heard) {
+        let part = |h: &listen::Heard| if h.measure.lufs < -69.0 { None } else { Some(format!("{} {:.1}", h.name, h.measure.lufs)) };
+        let playing: Vec<String> = h.iter().filter_map(part).collect();
+        o.push(format!("{name}, bars {}-{}: whole mix {}. {}", a / bar + 1.0, (b / bar).ceil(), if w.lufs < -69.0 { "silent".into() } else { format!("{:.1}, peak {:.1} dB, low {:.0}, mid {:.0}, high {:.0} dB", w.lufs, w.peak, w.bands[0], w.bands[1], w.bands[2]) }, if playing.is_empty() { "Nothing plays.".into() } else { playing.join(", ") }));
+        let bar_at = |secs: f64| { let mut x = *a; while x < *b && tempo.seconds(*a, x + 0.5) <= secs { x += 0.5; } x / bar + 1.0 };
+        o.extend(listen::warnings(h, bar_at).iter().map(|w| format!("  - {w}")));
+    }
+    Ok(o.join("\n"))
+}
+/// Recorded instruments that fit some words, or the main set.
+fn sounds(query: &str) -> String {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(|w| w.trim_end_matches('s').to_string()).collect();
+    let (mut out, mut more) = (vec![], 0);
+    for (stem, label, list) in fonts::packs() {
+        let mut groups: Vec<(&str, Vec<String>)> = vec![];
+        for i in list {
+            let family = fonts::family(i);
+            let text = format!("{} {family} {label} {}", i.label, i.id).to_lowercase();
+            // Alternative takes of the same instruments only show when asked for.
+            if words.is_empty() && !i.drums && i.id.split(':').nth(1) != Some("0") { more += 1; continue; }
+            if !words.iter().all(|w| text.contains(w.as_str())) { continue; }
+            if out.len() + groups.iter().map(|g| g.1.len()).sum::<usize>() >= 400 { more += 1; continue; }
+            let line = format!("{} {}", i.id, i.label);
+            match groups.iter_mut().find(|g| g.0 == family) { Some(g) => g.1.push(line), None => groups.push((family, vec![line])) }
+        }
+        if !groups.is_empty() { out.push(format!("{label} ({stem})\n{}", groups.iter().map(|g| format!("  {}: {}", g.0, g.1.join("; "))).collect::<Vec<_>>().join("\n"))); }
+    }
+    if out.is_empty() { return if words.is_empty() { "No recorded instruments are installed. The user can add a SoundFont (.sf2) file, or you can with add_sounds.".into() } else { format!("Nothing matches \"{query}\". Try one simpler word, or no query to see the main set.") }; }
+    if more > 0 { out.push(format!("{more} more not shown. Search by name to see them.")); }
+    out.join("\n")
 }
 fn balance(app: &Arc<App>, a: &Value, group: &str) -> Res<String> {
     let song = app.song();
@@ -131,6 +193,14 @@ fn act(app: &Arc<App>, key: &str, group: &str, known: u64, name: &str, a: &Value
         "check_song" => Ok(app.song().check()),
         "measure_mix" => mix(&app.song(), a),
         "balance" => balance(app, a, group),
+        "sounds" => Ok(sounds(a["query"].as_str().unwrap_or(""))),
+        "add_sounds" => app.add_sounds(std::path::Path::new(need("path")?)),
+        "versions" => match a["action"].as_str().unwrap_or("") {
+            "list" => Ok(app.versions().as_array().into_iter().flatten().map(|v| format!("{} \"{}\"{}, {} bars, {} tracks{}", v["id"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or(""), v["by"].as_str().filter(|b| !b.is_empty()).map_or(String::new(), |b| format!(" by {b}")), v["bars"], v["tracks"], if v["current"] == true { " (what is open now)" } else { "" })).collect::<Vec<_>>().join("\n")).map(|t| if t.is_empty() { "This song has no saved versions yet.".into() } else { format!("Newest first:\n{t}") }),
+            "save" => done(app.command("save_version", &json!({ "name": a["name"] }), By::Ai, Some(group))),
+            "open" => done(app.command("open_version", &json!({ "id": need("id")? }), By::Ai, Some(group))),
+            _ => Err("action must be list, save or open.".into()),
+        },
         "undo" => app.undo_own(key),
         "open_window" => show(app).map(|_| "Luna is on screen.".into()),
         "wait_for_user" => Ok(match app.wait(known, Duration::from_secs_f64(a["seconds"].as_f64().unwrap_or(45.0).clamp(1.0, 50.0))) {

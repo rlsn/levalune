@@ -1,6 +1,7 @@
 //! Voices: one sounding note each. They never allocate, so they are safe on the audio thread.
 use crate::bank::{Bank, RATE, Rng, Sound, Zone, hz};
-use crate::instruments::INSTRUMENTS;
+use crate::fonts::Preset;
+use crate::instruments::Instrument;
 use crate::song::Bend;
 use std::f32::consts::{PI, TAU};
 
@@ -21,7 +22,7 @@ const PLUCK: Patch = Patch { saws: 3, detune: 8.0, a: 0.002, d: 0.42, s: 0.0, r:
 const SYNBASS: Patch = Patch { saws: 2, detune: 5.0, saw: 0.8, square: 0.4, sub: 0.9, a: 0.003, d: 0.35, s: 0.65, r: 0.07, cut: 320.0, sweep: 2.8, fall: 0.16, q: 1.7, track: 0.3, drive: 1.0, gain: 0.30, ..BASE };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind { Off, Sampled(u8), Drum(u8), Patch(u8), Organ, Epiano, Sub }
+enum Kind { Off, Sampled(u8), Drum(u8), Patch(u8), Organ, Epiano, Sub, Recorded }
 
 #[derive(Clone)]
 pub struct Voice {
@@ -35,6 +36,9 @@ pub struct Voice {
     vel: f32, amp: f32, env: f32, rel: f32,
     zone: usize, pos: f64, step: f64,
     ph: [f32; 7], lfo: f32, z: [[f32; 2]; 2], horn: [[f32; 2]; 2], bend: Option<Bend>,
+    preset: Option<&'static Preset>, let_go: f32,
+    /// Voices of one group cut each other off, like open and closed hats.
+    pub group: u16,
 }
 
 /// Semitones away from the written pitch, given how long the note has sounded and how long it has left.
@@ -46,7 +50,7 @@ pub fn slide(b: &Bend, since: f32, left: f32) -> f32 {
 }
 
 impl Default for Voice {
-    fn default() -> Self { Voice { kind: Kind::Off, pitch: 0, live: false, left: 0, released: false, choke: false, age: 0, vel: 0.0, amp: 0.0, env: 0.0, rel: 1.0, zone: 0, pos: 0.0, step: 0.0, ph: [0.0; 7], lfo: 0.0, z: [[0.0; 2]; 2], horn: [[0.0; 2]; 2], bend: None } }
+    fn default() -> Self { Voice { kind: Kind::Off, pitch: 0, live: false, left: 0, released: false, choke: false, age: 0, vel: 0.0, amp: 0.0, env: 0.0, rel: 1.0, zone: 0, pos: 0.0, step: 0.0, ph: [0.0; 7], lfo: 0.0, z: [[0.0; 2]; 2], horn: [[0.0; 2]; 2], bend: None, preset: None, let_go: 0.0, group: 0 } }
 }
 
 fn blep(t: f32, dt: f32) -> f32 {
@@ -64,7 +68,7 @@ impl Voice {
     pub fn released(&self) -> bool { self.released }
     pub fn is_hat(&self) -> bool { matches!(self.kind, Kind::Drum(_)) && self.pitch == 46 }
 
-    pub fn start(&mut self, inst: usize, pitch: u8, vel: u8, bend: Option<Bend>, left: Option<i64>, rate: f32, bank: &Bank, seed: u32) {
+    pub fn start(&mut self, inst: &Instrument, pitch: u8, vel: u8, bend: Option<Bend>, left: Option<i64>, rate: f32, bank: &Bank, seed: u32) {
         let mut r = Rng(seed | 1);
         *self = Voice { pitch, bend, live: left.is_none(), left: left.unwrap_or(i64::MAX), vel: vel as f32 / 127.0, ..Voice::default() };
         for p in &mut self.ph { *p = r.next(); }
@@ -78,7 +82,7 @@ impl Voice {
             self.kind = Kind::Sampled(k);
         };
         self.amp = shaped;
-        match INSTRUMENTS[inst].id {
+        match inst.id {
             "piano" => { sampled(0, &bank.piano); self.amp *= 0.80; self.rel = 0.10; }
             "guitar" => { sampled(1, &bank.guitar); self.amp *= 0.78; self.rel = 0.09; }
             "bass" => { sampled(2, &bank.bass); self.amp *= 0.52; self.rel = 0.06; }
@@ -93,6 +97,14 @@ impl Voice {
             id => { self.kind = Kind::Patch(match id { "pad" => 0, "strings" => 1, "lead" => 2, "pluck" => 3, "trumpet" => 5, _ => 4 }); let p = patch(self.kind); self.amp *= p.gain; self.rel = p.r; }
         }
     }
+    /// Plays one recording of a sound pack.
+    pub fn start_recorded(&mut self, preset: &'static Preset, zone: usize, pitch: u8, vel: u8, bend: Option<Bend>, left: Option<i64>) {
+        let z = &preset.zones[zone];
+        // Drums ring out however short the note is.
+        let (live, left) = if preset.drums && z.looping.is_none() { (false, i64::MAX) } else { (left.is_none(), left.unwrap_or(i64::MAX)) };
+        *self = Voice { kind: Kind::Recorded, pitch, live, left, bend, vel: vel as f32 / 127.0, amp: 1.0, rel: z.amp.release, zone, preset: Some(preset), pos: z.start as f64, group: z.group, ..Voice::default() };
+        self.step = z.rate as f64;
+    }
     pub fn release(&mut self) { if !matches!(self.kind, Kind::Drum(_)) { self.released = true; self.live = false; } }
     /// Fast fade, for stopping and for a closed hat cutting an open one.
     pub fn choke(&mut self) { self.choke = true; self.released = true; self.live = false; }
@@ -101,7 +113,8 @@ impl Voice {
         if self.kind == Kind::Off { return; }
         let n = out.len();
         if !self.live && !self.released { self.left -= n as i64; if self.left <= 0 { self.release(); } }
-        let g1 = if self.released { (-(n as f32) / (rate * if self.choke { 0.006 } else { self.rel } * 0.4)).exp() } else { 1.0 };
+        if self.released && self.let_go == 0.0 { self.let_go = self.age as f32 / rate + 1e-9; }
+        let g1 = if self.released && (self.kind != Kind::Recorded || self.choke) { (-(n as f32) / (rate * if self.choke { 0.006 } else { self.rel } * 0.4)).exp() } else { 1.0 };
         let start = self.amp;
         self.amp *= g1;
         let dv = (self.amp - start) / n as f32;
@@ -111,7 +124,7 @@ impl Voice {
         if let Some(b) = &self.bend {
             bend = slide(b, t, self.left.clamp(0, 1 << 40) as f32 / rate);
             // The synths have vibrato of their own to replace; the rest get it here.
-            if let (Some(v), false) = (b.vib, matches!(self.kind, Kind::Patch(_))) { bend += v / 100.0 * ((t - 0.15) * 4.0).clamp(0.0, 1.0) * (TAU * 5.5 * t).sin(); }
+            if let (Some(v), false) = (b.vib, matches!(self.kind, Kind::Patch(_) | Kind::Recorded)) { bend += v / 100.0 * ((t - 0.15) * 4.0).clamp(0.0, 1.0) * (TAU * 5.5 * t).sin(); }
         }
         let pitch = self.pitch as f32 + bend;
         let step = if bend == 0.0 { self.step } else { self.step * 2f64.powf(bend as f64 / 12.0) };
@@ -184,11 +197,47 @@ impl Voice {
                     o[0] += x; o[1] += x; g += dv;
                 }
             }
+            Kind::Recorded => self.recorded(out, rate, t, bend),
             Kind::Patch(_) => self.patch(out, rate, start, dv, t, bend),
         }
         if self.released && self.amp < 1e-5 { self.kind = Kind::Off; }
     }
 
+    fn recorded(&mut self, out: &mut [[f32; 2]], rate: f32, t: f32, bend: f32) {
+        let Some(p) = self.preset else { return };
+        let (z, d) = (&p.zones[self.zone], p.data);
+        let t1 = t + out.len() as f32 / rate;
+        // Loudness follows the pack's envelope, then falls evenly in dB once the key is let go.
+        let gone = |t: f32| if self.released { 10f32.powf(-5.0 * (t - self.let_go).max(0.0) / z.amp.release) } else { 1.0 };
+        let held = |t: f32| z.amp.at(if self.released { t.min(self.let_go) } else { t }, true) * gone(t);
+        let level = z.gain * self.vel.powf(1.7) * 0.56;
+        let (g0, g1) = (self.env, held(t1) * level * self.amp);
+        self.env = g1;
+        let m = if z.to_pitch != 0.0 || z.to_filter != 0.0 { z.modulation.at(t, false) } else { 0.0 };
+        let own = self.bend.and_then(|b| b.vib).map_or_else(|| (TAU * z.vib.1 * (t - z.vib.0).max(0.0)).sin() * z.vib.2, |v| v * ((t - 0.15) * 4.0).clamp(0.0, 1.0) * (TAU * 5.5 * t).sin());
+        let semis = (self.pitch as f32 - z.root) * z.track + bend + own / 100.0 + m * z.to_pitch;
+        let step = self.step / rate as f64 * 2f64.powf(semis as f64 / 12.0);
+        let (pan_l, pan_r) = ((1.0 - z.pan).min(1.0), (1.0 + z.pan).min(1.0));
+        let cut = z.cutoff * 2f32.powf(m * z.to_filter);
+        let filter = (z.cutoff < 15000.0 || z.to_filter != 0.0) && cut < rate * 0.4;
+        let g = (PI * cut.clamp(60.0, rate * 0.4) / rate).tan(); let a1 = 1.0 / (1.0 + g * (g + 1.0 / z.q));
+        let looping = z.looping.filter(|l| !(l.2 && self.released));
+        let n = out.len() as f32;
+        for (i, o) in out.iter_mut().enumerate() {
+            if let Some((a, b, _)) = looping { while self.pos >= b as f64 { self.pos -= (b - a) as f64; } } else if self.pos >= z.end as f64 - 3.0 { self.kind = Kind::Off; return; }
+            let k = self.pos as usize; let f = (self.pos - k as f64) as f32;
+            let at = |j: usize| { let mut j = j; if let Some((a, b, _)) = looping && j >= b { j = a + (j - b) % (b - a); } d[j.min(d.len() - 1)] as f32 / 32768.0 };
+            // Four-point curve: these recordings are often at half the output rate, where straight lines sound dull.
+            let (w, x, y, u) = (at(k.saturating_sub(1).max(z.start)), at(k), at(k + 1), at(k + 2));
+            let (c1, c2, c3) = (0.5 * (y - w), w - 2.5 * x + 2.0 * y - 0.5 * u, 0.5 * (u - w) + 1.5 * (x - y));
+            let mut s = ((c3 * f + c2) * f + c1) * f + x;
+            if filter { let h = &mut self.z[0]; let v3 = s - h[1]; let v1 = a1 * h[0] + g * a1 * v3; let v2 = h[1] + g * v1; h[0] = 2.0 * v1 - h[0]; h[1] = 2.0 * v2 - h[1]; s = v2; }
+            let s = s * (g0 + (g1 - g0) * (i + 1) as f32 / n);
+            o[0] += s * pan_l; o[1] += s * pan_r;
+            self.pos += step;
+        }
+        if t1 > z.amp.delay + z.amp.attack && g1 < 1e-5 { self.kind = Kind::Off; }
+    }
     fn patch(&mut self, out: &mut [[f32; 2]], rate: f32, start: f32, dv: f32, t: f32, bend: f32) {
         let (p, n) = (patch(self.kind), out.len() as f32);
         self.lfo = (self.lfo + 5.3 * n / rate).fract();

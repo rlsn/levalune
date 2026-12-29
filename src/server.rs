@@ -4,12 +4,13 @@ use crate::song::By;
 use crate::{engine::Msg, tools};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -43,6 +44,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/state", get(|State(app): A| async move { Json(app.state()) }))
         .route("/api/songs", get(|State(app): A| async move { blocking(move || Ok(app.list())).await }))
         .route("/api/devices", get(|| async { blocking(|| Ok(crate::audio::devices().iter().map(|d| json!({ "id": d.id, "name": d.name, "default": d.default })).collect())).await }))
+        .route("/api/microphones", get(|| async { blocking(|| Ok(crate::audio::microphones().iter().map(|d| json!({ "id": d.id, "name": d.name, "default": d.default })).collect())).await }))
+        .route("/api/versions", get(|State(app): A| async move { blocking(move || Ok(app.versions())).await }))
+        // What lies between two beats on some tracks, for the window's clipboard.
+        .route("/api/grab", post(|State(app): A, Json(b): Json<Value>| async move {
+            let tracks: Vec<String> = b["tracks"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(Into::into)).collect();
+            reply(Ok(json!(app.song().cutting(&tracks, b["from"].as_f64().unwrap_or(0.0), b["to"].as_f64().unwrap_or(0.0)))))
+        }))
+        .route("/api/sounds", post(sounds).layer(DefaultBodyLimit::disable()))
         .route("/api/cmd", post(|State(app): A, Json(b): Json<Value>| async move {
             blocking(move || app.command(b["name"].as_str().unwrap_or(""), b.get("args").unwrap_or(&json!({})), By::User, b["group"].as_str()).map(|d| json!(d))).await
         }))
@@ -72,6 +81,32 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(DefaultBodyLimit::max(20 << 20)).layer(axum::middleware::from_fn(local_only)).with_state(app)
 }
 
+/// Takes in a sound pack dropped on the window. These run to hundreds of megabytes, so it goes straight to disk.
+async fn sounds(State(app): A, Query(q): Query<std::collections::HashMap<String, String>>, body: axum::body::Body) -> Response {
+    let name: String = q.get("name").map(String::as_str).unwrap_or("").chars().map(|c| if c.is_alphanumeric() || " -_.()".contains(c) { c } else { '-' }).collect();
+    let name = name.trim_matches(['.', ' ']).to_string();
+    if !name.to_lowercase().ends_with(".sf2") || name.len() > 120 { return reply(Err("Sound packs are SoundFont files, ending in .sf2.".into())); }
+    // A folder of its own keeps the pack's name and never touches one that is already there.
+    let dir = app.sounds_folder().join(format!("incoming-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let path = dir.join(&name);
+    let (d, p) = (dir.clone(), path.clone());
+    let took = async {
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(&p).map_err(|e| e.to_string())?;
+        let (mut s, mut size) = (body.into_data_stream(), 0u64);
+        while let Some(b) = s.next().await {
+            let b = b.map_err(|_| "The file did not arrive whole.".to_string())?;
+            size += b.len() as u64;
+            if size > 2 << 30 { return Err("That sound pack is too large. The most Luna can use is 2 GB.".to_string()); }
+            std::io::Write::write_all(&mut f, &b).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }.await;
+    let r = match took { Ok(()) => blocking(move || app.add_sounds(&path).map(|t| json!({ "text": t }))).await, Err(e) => reply(Err(e)) };
+    let _ = std::fs::remove_file(dir.join(&name)); let _ = std::fs::remove_dir(dir);
+    r
+}
+
 async fn socket(app: Arc<App>, mut ws: WebSocket) {
     let mut rx = app.tx.subscribe();
     app.clients.fetch_add(1, Relaxed);
@@ -94,7 +129,7 @@ async fn socket(app: Arc<App>, mut ws: WebSocket) {
                             Some("on") => { down.push(p); app.key(true, p, vel, at); }
                             Some("off") => { down.retain(|x| *x != p); app.key(false, p, 0, at); }
                             Some("pedal") => app.shared.send(Msg::Pedal { on: v["on"] == true, at }),
-                            Some("select") => app.select(v["track"].as_str(), v["clip"].as_str()),
+                            Some("select") => app.select(&v),
                             Some("preview") => app.preview(v["track"].as_str().unwrap_or(""), p, vel),
                             _ => {}
                         }

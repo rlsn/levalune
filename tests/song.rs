@@ -132,3 +132,56 @@ fn track(i: &str) -> (&'static str, Value) { ("add_track", json!({ "instrument":
     assert!((back.tempo().seconds(0.0, 16.0) - t.seconds(0.0, 16.0)).abs() < 0.1, "{:?}", back.tempo);
     assert_eq!(back.tracks[0].instrument, "trumpet");
 }
+#[test] fn notes_change_by_rule_and_the_rest_stay_put() {
+    let s = run(&new(), &[track("lead"), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 2, "notes": "0 2 A4 100; 2 0.5 B4 100 in-1; 2.5 0.5 C5 100; 3 1 D5 100; 4 3 E5 100; 7.25 0.5 F5 100" })),
+        track("kitrock"), ("write_clip", json!({ "track": "t3", "start_bar": 1, "bars": 1, "repeat": 4, "drums": { "hat": "xxxx", "kick": "x..." } }))]);
+    let lead = |s: &Song| s.clips.iter().find(|c| c.track == "t1").unwrap().notes.clone();
+    // Vibrato on every note longer than a beat.
+    let a = run(&s, &[("edit_notes", json!({ "track": "t1", "min_length": 1.01, "vib": 35 }))]);
+    assert_eq!(lead(&a).iter().map(|n| n.x.and_then(|x| x.vib)).collect::<Vec<_>>(), [Some(35.0), None, None, None, Some(35.0), None]);
+    assert_eq!(lead(&a)[1].x, lead(&s)[1].x);
+    // Softer off-beats, on one drum only, everywhere it repeats.
+    let b = run(&s, &[("edit_notes", json!({ "track": "t3", "drums": ["hat"], "position": "off_beat", "velocity": -30 }))]);
+    let kit = &b.clips[1];
+    assert_eq!((kit.loop_len, kit.notes.iter().filter(|n| n.v == 66).count(), kit.notes.iter().filter(|n| n.v == 96).count()), (4.0, 12, 8));
+    // Only bars 2 and 3 of a pattern that repeats four times: the other rounds keep theirs.
+    let c = run(&s, &[("edit_notes", json!({ "track": "t3", "from_bar": 2, "bars": 2, "velocity_scale": 0.5 }))]);
+    let kit = &c.clips[1];
+    assert_eq!((kit.loop_len, kit.sounding().len(), s.clips[1].sounding().len()), (16.0, 80, 80));
+    assert!(kit.sounding().iter().all(|n| (n.v == 48) == (4.0..12.0).contains(&n.s)));
+    for (what, want) in [(json!({ "low": "C5", "high": "D5", "transpose": 12 }), vec![69, 71, 84, 86, 76, 77]), (json!({ "position": "and", "transpose": 1 }), vec![69, 71, 73, 74, 76, 77]), (json!({ "position": "bar_start", "transpose": -1 }), vec![68, 71, 72, 74, 75, 77]), (json!({ "max_length": 0.5, "delete": true }), vec![69, 74, 76])] {
+        let mut w = what.clone(); w["track"] = json!("t1");
+        assert_eq!(lead(&run(&s, &[("edit_notes", w)])).iter().map(|n| n.p).collect::<Vec<_>>(), want, "{what}");
+    }
+    let d = run(&s, &[("edit_notes", json!({ "clip": "c2", "length_scale": 0.5, "shift": -0.5, "plain": true }))]);
+    assert_eq!((lead(&d)[0].s, lead(&d)[0].d, lead(&d)[1].x, lead(&d)[4].s), (0.0, 1.0, None, 3.5));
+    assert!(err(&s, "edit_notes", json!({ "track": "t1", "min_length": 9, "vib": 1 }), By::Ai).contains("No notes match"));
+    assert!(err(&s, "edit_notes", json!({ "track": "t1" }), By::Ai).contains("Say what to change"));
+    assert!(err(&s, "edit_notes", json!({ "track": "t3", "transpose": 1 }), By::Ai).contains("drum track"));
+    // Across all tracks, the locked one is left alone and named.
+    let mut l = run(&s, &[("update_track", json!({ "track": "t3", "locked": true, "name": "Kit" }))]);
+    assert!(l.run("edit_notes", &json!({ "velocity": -10 }), By::Ai).unwrap().text.contains("locked by the user: Kit"));
+    assert_eq!(l.clips[1].notes, s.clips[1].notes);
+}
+#[test] fn stretches_and_groups_of_blocks() {
+    let s = run(&new(), &[track("piano"), track("bass"), track("kitrock"), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 1, "repeat": 4, "notes": "0 1 C4; 2 1 E4" })), ("write_clip", json!({ "track": "t2", "start_bar": 2, "bars": 2, "notes": "0 4 C2; 4 4 G2" })),
+        ("automate", json!({ "track": "t1", "setting": "volume", "points": "1 -10; 5 0" }))]);
+    let on = |s: &Song, t: &str| { let mut v: Vec<(f64, f64)> = s.clips.iter().filter(|c| c.track == t).map(|c| (c.start, c.length)).collect(); v.sort_by(|a, b| a.0.total_cmp(&b.0)); v };
+    let a = run(&s, &[("clear_bars", json!({ "from_bar": 2, "bars": 2 }))]);
+    assert_eq!((on(&a, "t1"), on(&a, "t2")), (vec![(0.0, 4.0), (12.0, 4.0)], vec![]));
+    let a = run(&s, &[("clear_bars", json!({ "from_bar": 2, "bars": 1, "tracks": ["t2"] }))]);
+    assert_eq!((on(&a, "t1"), on(&a, "t2")), (vec![(0.0, 16.0)], vec![(8.0, 4.0)]));
+    // Copy bars 2-3 of both, then paste over bar 5 onwards.
+    let cut = s.cutting(&["t1".into(), "t2".into()], 4.0, 12.0);
+    let b = run(&s, &[("paste_clips", json!({ "cutting": cut, "at": 16, "clear": 8 }))]);
+    assert_eq!((on(&b, "t1"), on(&b, "t2")), (vec![(0.0, 16.0), (16.0, 8.0)], vec![(4.0, 8.0), (16.0, 8.0)]));
+    assert_eq!((b.track_notes("t2").iter().map(|n| (n.s, n.p)).collect::<Vec<_>>(), b.tracks[0].curves.len()), (vec![(4.0, 36), (8.0, 43), (16.0, 36), (20.0, 43)], 2));
+    let ids: Vec<&str> = s.clips.iter().map(|c| c.id.as_str()).collect();
+    // Two blocks move together and stop together at bar 1.
+    assert_eq!({ let m = run(&s, &[("move_clips", json!({ "clips": ids, "by": -8 }))]); (on(&m, "t1"), on(&m, "t2")) }, (vec![(0.0, 16.0)], vec![(4.0, 8.0)]));
+    let m = run(&s, &[("move_clips", json!({ "clips": ids, "by": 16, "copy": true }))]);
+    assert_eq!((m.clips.len(), on(&m, "t2")), (4, vec![(4.0, 8.0), (20.0, 8.0)]));
+    assert!(err(&s, "move_clips", json!({ "clips": ids, "rows": 1 }), By::User).contains("Drum blocks"));
+    assert!(err(&s, "move_clips", json!({ "clips": ids, "rows": -1 }), By::User).contains("no track there"));
+    assert!(run(&s, &[("delete_clips", json!({ "clips": ids }))]).clips.is_empty());
+}

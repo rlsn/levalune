@@ -98,7 +98,7 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let t = |k: &str, n: &str, v: Value| tools::run(&a, k, if k == "x" { "claude-code" } else { "codex" }, n, &v);
     t("x", "add_track", json!({ "instrument": "piano", "name": "Keys" })).unwrap();
     c("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 1, "notes": "0 1 C4 90" }));
-    a.select(Some("t1"), Some("c2"));
+    a.select(&json!({ "track": "t1", "clip": "c2" }));
     // Told about it once, on whatever it does next.
     let next = t("x", "set_song", json!({ "bpm": 90 })).unwrap();
     assert!(next.contains("the user:"), "{next}");
@@ -127,6 +127,7 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let p = |n: &str, w: &[&str]| cli::parse(tools.iter().find(|t| t.name == n).unwrap(), &w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     assert_eq!(p("add_track", &["instrument=pad", "name=80", "eq.high-cut=900", "comp.on=yes"]).unwrap(), json!({ "instrument": "pad", "name": "80", "eq": { "high_cut": 900.0 }, "comp": { "on": true } }));
     assert_eq!(p("write_clip", &["track=Drums", "bars=1", "drums.kick=X...x...", "{\"start_bar\": 2}"]).unwrap(), json!({ "track": "Drums", "bars": 1.0, "start_bar": 2, "drums": { "kick": "X...x..." } }));
+    assert_eq!(p("edit_notes", &["tracks=Lead 1, Pad", "in=-2", "delete=false"]).unwrap(), json!({ "tracks": ["Lead 1", "Pad"], "in": -2.0, "delete": false }));
     assert!(p("add_track", &["instrumnt=pad"]).unwrap_err().contains("help add_track"));
     assert!(p("add_track", &["volume=loud"]).is_err() && p("add_track", &["pad"]).is_err());
     assert!(cli::help().contains("write_clip") && cli::help_for(tools.iter().find(|t| t.name == "add_track").unwrap()).contains("eq.high_cut"));
@@ -154,4 +155,116 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let t = tools.iter().find(|t| t.name == "balance").unwrap();
     let p = cli::parse(t, &["reference=Piano".into(), "levels.Lead-2=3".into()]).unwrap();
     assert_eq!(p, json!({ "reference": "Piano", "levels": { "Lead-2": 3.0 } }));
+}
+#[test] fn versions_switch_back_and_forth_and_undo_survives_closing() {
+    let (a, dir) = app("versions");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None);
+    let t = |n: &str, v: Value| tools::run(&a, "x", "claude-code", n, &v);
+    assert!(c("save_version", json!({})).is_err());
+    c("add_track", json!({ "instrument": "piano" })).unwrap();
+    c("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 1, "notes": "0 1 C4 90" })).unwrap();
+    c("save_version", json!({ "name": "Plain" })).unwrap();
+    t("edit_notes", json!({ "track": "t1", "transpose": 7 })).unwrap();
+    assert!(t("versions", json!({ "action": "save", "name": "Higher" })).unwrap().contains("Higher"));
+    c("set_loop", json!({ "on": true, "start_bar": 1, "bars": 1 })).unwrap(); // not part of a version
+    let list = t("versions", json!({ "action": "list" })).unwrap();
+    assert!(list.contains("\"Higher\" by Claude Code") && list.matches("open now").count() == 1, "{list}");
+    let pitch = || a.song().clips[0].notes[0].p;
+    assert!(!t("versions", json!({ "action": "open", "id": "plain" })).unwrap().contains("kept"));
+    assert_eq!((pitch(), a.song().looping.on), (60, true));
+    // An edit made after switching is not lost by switching again.
+    c("update_clip", json!({ "clip": "c2", "transpose": 1 })).unwrap();
+    assert!(t("versions", json!({ "action": "open", "id": "Higher" })).unwrap().contains("Plain, edited"));
+    assert_eq!((pitch(), a.versions().as_array().unwrap().len()), (67, 3));
+    c("undo", json!({})).unwrap();
+    assert_eq!(pitch(), 61);
+    assert!(a.command("delete_version", &json!({ "id": "Plain" }), By::Ai, None).is_err());
+    let id = a.versions()[2]["id"].as_str().unwrap().to_string();
+    c("delete_version", json!({ "id": id })).unwrap();
+    assert!(c("delete_version", json!({ "id": "../../settings" })).is_err());
+    a.close();
+    // Closed and opened again: the song, its versions and its undo and redo steps are all there.
+    let b = App::new(dir.clone());
+    let d = |n: &str| b.command(n, &json!({}), By::User, None);
+    let pitch = || b.song().clips[0].notes[0].p;
+    assert_eq!((pitch(), b.versions().as_array().unwrap().len(), b.list().as_array().unwrap().len()), (61, 2, 1));
+    d("redo").unwrap(); assert_eq!(pitch(), 67);
+    d("undo").unwrap(); d("undo").unwrap(); assert_eq!(pitch(), 60);
+    while d("undo").is_ok() {}
+    assert!(b.song().tracks.is_empty());
+    // Each song has its own history.
+    b.command("new_song", &json!({}), By::User, None).unwrap();
+    assert!(b.state()["undo"].is_null() && b.versions().as_array().unwrap().is_empty());
+    // A damaged history file costs the history, not the song.
+    for e in std::fs::read_dir(&dir).unwrap().flatten() { if e.path().extension().is_some_and(|x| x == "jsonl") { std::fs::write(e.path(), b"{\"redo\":fal").unwrap(); } }
+    let id = b.list().as_array().unwrap().iter().find(|s| s["tracks"] == 0 && s["title"] == "Untitled").unwrap()["id"].clone();
+    b.command("open_song", &json!({ "id": id }), By::User, None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn agents_see_the_marked_stretch() {
+    let (a, dir) = app("range");
+    let t = |n: &str, v: Value| tools::run(&a, "x", "claude-code", n, &v).unwrap();
+    for i in ["piano", "bass"] { t("add_track", json!({ "instrument": i })); t("write_clip", json!({ "track": if i == "piano" { "Piano" } else { "Bass guitar" }, "start_bar": 1, "bars": 8, "notes": "0 1 C3 90" })); }
+    a.select(&json!({ "t": "select", "track": "t1", "range": [16, 32], "tracks": ["t1"], "clips": [] }));
+    let r = t("get_song", json!({}));
+    assert!(r.contains("SELECTED: bars 5-8 (from_bar 5, bars 4) on t1 \"Piano\""), "{r}");
+    a.select(&json!({ "track": "t1", "range": [16, 32], "tracks": ["t1", "t3"] }));
+    assert!(t("get_song", json!({})).contains("on every track"));
+    a.select(&json!({ "track": "t1", "clip": "c2", "clips": ["c2", "c4"], "range": null }));
+    assert!(t("get_song", json!({})).contains("Selected clips: c2 \"Piano\", c4 \"Bass guitar\""));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// A hummed tune, in real time against a running song, but with a made-up voice instead of a microphone.
+#[test] fn humming_lands_on_the_beat() {
+    use luna::hum::Ear;
+    use std::{sync::Mutex, time::{Duration, Instant}};
+    let (a, dir) = app("hum");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
+    c("set_song", json!({ "bpm": 150 })); c("add_track", json!({ "instrument": "kit808" })); c("add_track", json!({ "instrument": "piano" }));
+    assert!(a.hum(Some("t1"), Arc::default(), None).unwrap_err().contains("drum track"));
+    assert!(a.command("hum", &json!({}), By::Ai, None).is_err());
+    a.run(false);
+    std::thread::sleep(Duration::from_millis(200));
+    let ear = Arc::<Mutex<Ear>>::default();
+    c("arm", json!({ "track": "t2" }));
+    a.hum(None, ear.clone(), None).unwrap();
+    // The singer starts on the first beat after a bar of clicks: 4 beats at 150 BPM are 1.6 s.
+    let (began, rate) = (Instant::now(), 48000u32);
+    let tune = [(60.0, 0.0, 0.9), (62.0, 1.0, 1.9), (64.0, 2.0, 2.9), (64.0, 3.0, 3.8), (67.0, 4.0, 6.0)];
+    let mut phase = 0f64;
+    for k in 0..420u64 {
+        let x: Vec<f32> = (0..480).map(|i| { let beat = ((k * 480 + i) as f64 / rate as f64 - 1.6) * 2.5; let Some(n) = tune.iter().find(|n| beat >= n.1 && beat < n.2) else { return 0.0 }; phase += 440.0 * 2f64.powf((n.0 - 69.0) / 12.0) / rate as f64; let p = phase * std::f64::consts::TAU; ((p.sin() + 0.5 * (2.0 * p).sin() + 0.25 * (3.0 * p).sin()) * 0.08) as f32 }).collect();
+        let at = began + Duration::from_millis(k * 10);
+        ear.lock().unwrap().hear(&x, rate, at);
+        std::thread::sleep((at + Duration::from_millis(10)).saturating_duration_since(Instant::now()));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    c("stop", json!({}));
+    let s = a.song();
+    let clip = s.clips.first().expect("a recording");
+    assert_eq!((clip.name.as_str(), clip.track.as_str(), clip.notes.iter().map(|n| (n.p, n.s, n.d)).collect::<Vec<_>>()), ("Humming", "t2", vec![(60, 0.0, 1.0), (62, 1.0, 1.0), (64, 2.0, 1.0), (64, 3.0, 1.0), (67, 4.0, 2.0)]), "{:?}", clip.notes);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn every_section_is_measured_in_one_go() {
+    let (a, dir) = app("sections");
+    let t = |n: &str, v: Value| tools::run(&a, "x", "claude-code", n, &v).unwrap();
+    t("add_track", json!({ "instrument": "piano" })); t("add_track", json!({ "instrument": "strings" }));
+    t("write_clip", json!({ "track": "Piano", "start_bar": 1, "bars": 1, "repeat": 8, "notes": "0 1 C4,E4 70; 2 1 C4,E4 70" }));
+    t("write_clip", json!({ "track": "Strings", "start_bar": 5, "bars": 4, "notes": "0 16 C4,G4 110" }));
+    t("set_sections", json!({ "sections": [{ "name": "Verse", "start_bar": 1, "bars": 4 }, { "name": "Chorus", "start_bar": 5, "bars": 4 }] }));
+    let r = t("measure_mix", json!({ "by_section": true }));
+    let l: Vec<&str> = r.lines().filter(|l| l.contains("whole mix")).collect();
+    assert!(l.len() == 2 && l[0].starts_with("Verse, bars 1-4") && !l[0].contains("Strings") && l[1].contains("Strings -"), "{r}");
+    let whole = |l: &str| -> f64 { l.split("whole mix ").nth(1).unwrap().split(',').next().unwrap().parse().unwrap() };
+    assert!(whole(l[1]) > whole(l[0]) + 1.0, "{r}");
+    // The same numbers as measuring that section by itself.
+    let alone = t("measure_mix", json!({ "start_bar": 5, "bars": 4 }));
+    let one: f64 = alone.lines().find(|l| l.starts_with("Whole mix")).unwrap().split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((one - whole(l[1])).abs() < 0.4, "{one} against {}", whole(l[1]));
+    if luna::fonts::instrument("windows:0:40").is_some() {
+        assert!(t("sounds", json!({ "query": "violins" })).contains("windows:0:40 Violin") && t("sounds", json!({})).contains("Tenor Sax"));
+        t("add_track", json!({ "instrument": "violin", "name": "Solo" }));
+        assert_eq!(a.song().tracks[2].instrument, "windows:0:40");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

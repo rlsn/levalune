@@ -48,7 +48,7 @@ fn main() {
         let a = app.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(20));
-            if a.clients.load(std::sync::atomic::Ordering::Relaxed) == 0 && a.agents.lock().unwrap().quiet(Duration::from_secs(600)) && a.closed() { a.save(); std::process::exit(0); }
+            if a.clients.load(std::sync::atomic::Ordering::Relaxed) == 0 && a.agents.lock().unwrap().quiet(Duration::from_secs(600)) && a.closed() { a.close(); std::process::exit(0); }
         });
     }
     let mut first = !background;
@@ -64,6 +64,6 @@ fn main() {
                 open = Some((window, view));
             }
         }
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event { app.stop(); app.save(); *flow = ControlFlow::Exit; }
+        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event { app.close(); *flow = ControlFlow::Exit; }
     });
 }

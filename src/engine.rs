@@ -5,7 +5,8 @@ use crate::audio::{Render, Stats};
 use crate::bank::{self, Bank};
 use crate::change::{Curve, Knob, Tempo, value};
 use crate::fx::*;
-use crate::instruments;
+use crate::fonts;
+use crate::instruments::{self, Instrument};
 use crate::song::{Bend, Comp, Eq, Note, Song};
 use crate::synth::Voice;
 use crossbeam_queue::ArrayQueue;
@@ -15,11 +16,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 const CHUNK: usize = 32;
-const VOICES: usize = 24;
+const VOICES: usize = 32;
 
 /// The song boiled down to what playback needs.
 pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub master: (f32, Eq, Comp, Vec<Curve>) }
-pub struct Strip { pub slot: usize, inst: usize, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
+pub struct Strip { pub slot: usize, sound: Sound, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
+/// What a track plays with: a built-in instrument, or a recorded one with its samples.
+#[derive(Clone, Copy)]
+pub struct Sound { pub inst: &'static Instrument, pub preset: Option<&'static fonts::Preset> }
+impl Sound {
+    fn of(id: &str) -> Sound {
+        let (inst, preset) = (instruments::instrument_or_missing(id), fonts::preset(id));
+        // Without its pack, a recorded instrument falls back to the nearest built-in one.
+        if preset.is_none() && fonts::is_pack_id(id) { let near = if inst.drums { "kitrock" } else { instruments::for_program(inst.gm) }; return Sound { inst: instruments::instrument(near).unwrap(), preset }; }
+        Sound { inst, preset }
+    }
+}
 fn gains(on: bool, volume: f64, pan: f64) -> [f32; 2] {
     let g = if on && volume > -59.9 { db(volume as f32) } else { 0.0 };
     let a = (pan as f32 + 1.0) * std::f32::consts::FRAC_PI_4;
@@ -47,7 +59,7 @@ impl Slots {
             self.0.insert(t.id.clone(), slot);
             let on = !t.mute && (!solo || t.solo);
             Some(Strip {
-                slot, inst: instruments::index(&t.instrument), on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
+                slot, sound: Sound::of(&t.instrument), on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
                 eq: t.eq.clone(), comp: t.comp.clone(), reverb: t.reverb as f32, delay: t.delay as f32, notes: song.track_notes(&t.id),
             })
         }).collect();
@@ -65,6 +77,8 @@ pub enum Msg {
     /// Starts at a beat after this many beats of clicks.
     Record(f64, f64),
     Metronome(bool), Live(Option<usize>),
+    /// Plays none of the written notes, so a microphone hears only the singer and the click.
+    Quiet(bool),
     On { p: u8, v: u8, at: Instant }, Off { p: u8, at: Instant }, Pedal { on: bool, at: Instant },
     Preview { slot: usize, p: u8, v: u8 },
 }
@@ -74,13 +88,15 @@ pub struct Played { pub on: bool, pub p: u8, pub v: u8, pub beat: f64 }
 
 pub struct Shared {
     pub inbox: ArrayQueue<Msg>, trash: ArrayQueue<Box<Plan>>, pub played: ArrayQueue<Played>,
+    /// Which beat was being heard at which moment, noted all through a recording so a microphone can be lined up with the song.
+    pub marks: ArrayQueue<(Instant, f64)>,
     pos: AtomicU64, pub playing: AtomicBool, pub recording: AtomicBool, pub counting: AtomicBool,
     levels: [AtomicU32; MAX_TRACKS + 1], pub squeeze: [AtomicU32; MAX_TRACKS + 1],
 }
 impl Default for Shared {
     fn default() -> Self {
         Shared {
-            inbox: ArrayQueue::new(4096), trash: ArrayQueue::new(4096), played: ArrayQueue::new(65536), pos: AtomicU64::new(0), playing: AtomicBool::new(false),
+            inbox: ArrayQueue::new(4096), trash: ArrayQueue::new(4096), played: ArrayQueue::new(65536), marks: ArrayQueue::new(1024), pos: AtomicU64::new(0), playing: AtomicBool::new(false),
             recording: AtomicBool::new(false), counting: AtomicBool::new(false), levels: std::array::from_fn(|_| AtomicU32::new(0)), squeeze: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -105,8 +121,11 @@ pub struct Engine {
     shared: Arc<Shared>, stats: Option<Arc<Stats>>, bank: Arc<Bank>, rate: f32,
     plan: Box<Plan>, channels: Box<[Channel]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
     state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, click: (f32, f32, f32),
-    live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32,
+    live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32, still: bool, marked: usize,
 }
+
+/// A silent voice, or else the one that will be missed least.
+fn free(voices: &[Voice]) -> usize { voices.iter().position(|v| !v.active()).unwrap_or_else(|| voices.iter().enumerate().max_by_key(|(_, v)| (v.released(), v.age)).map_or(0, |x| x.0)) }
 
 impl Engine {
     pub fn new(shared: Arc<Shared>) -> Self {
@@ -114,28 +133,35 @@ impl Engine {
         Engine {
             shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(),
             reverb: Reverb::new(rate), delay: Delay::new(rate), eq: EqFx::default(), comp: CompFx::default(), limiter: Limiter::default(),
-            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77,
+            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0,
         }
     }
 
     fn rewind(&mut self) { for s in &self.plan.strips { self.channels[s.slot].cursor = s.notes.partition_point(|n| n.s < self.pos - 1e-9); } }
     fn hush(&mut self) { for c in &mut self.channels { for v in &mut c.voices { if v.active() && !v.live { v.choke(); } } } }
 
-    fn note(&mut self, slot: usize, inst: usize, p: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
+    fn note(&mut self, slot: usize, sound: Sound, p: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let ch = &mut self.channels[slot];
         ch.woken |= ch.quiet;
         ch.quiet = false;
-        let id = instruments::INSTRUMENTS[inst].id;
+        if let Some(preset) = sound.preset {
+            // One key may sound several recordings at once, such as a left and a right one.
+            for (z, zone) in preset.zones.iter().enumerate().filter(|(_, z)| (z.keys.0..=z.keys.1).contains(&p) && (z.vels.0..=z.vels.1).contains(&v)) {
+                if zone.group > 0 { for o in &mut ch.voices { if o.active() && o.group == zone.group && o.age > 0 { o.choke(); } } }
+                let i = free(&ch.voices);
+                ch.voices[i].start_recorded(preset, z, p, v, x, left);
+            }
+            return;
+        }
+        let (inst, id) = (sound.inst, sound.inst.id);
         if matches!(id, "kit808" | "kitrock") && matches!(p, 42 | 44 | 46) { for v in &mut ch.voices { if v.active() && v.is_hat() { v.choke(); } } }
         if id == "sub808" { for v in &mut ch.voices { if v.active() && !v.released() { v.choke(); } } }
-        let i = ch.voices.iter().position(|v| !v.active()).unwrap_or_else(|| {
-            ch.voices.iter().enumerate().max_by_key(|(_, v)| (v.released(), v.age)).map_or(0, |x| x.0)
-        });
+        let i = free(&ch.voices);
         ch.voices[i].start(inst, p, v, x, left, self.rate, &self.bank, self.seed);
     }
     fn bpm(&self) -> f64 { self.plan.tempo.bpm(self.pos) }
-    fn inst(&self, slot: usize) -> Option<usize> { self.plan.strips.iter().find(|s| s.slot == slot).map(|s| s.inst) }
+    fn inst(&self, slot: usize) -> Option<Sound> { self.plan.strips.iter().find(|s| s.slot == slot).map(|s| s.sound) }
 
     /// The beat the player was hearing when they moved, not the one being computed now.
     fn heard(&self, at: Instant) -> f64 {
@@ -164,6 +190,7 @@ impl Engine {
                 self.state = if count > 0.0 { State::Counting } else { State::Playing }; self.rewind();
             }
             Msg::Metronome(on) => self.metronome = on,
+            Msg::Quiet(on) => self.still = on,
             Msg::Live(s) => { if let Some(o) = self.live { for v in &mut self.channels[o].voices { if v.live { v.release(); } } } self.live = s; }
             Msg::On { p, v, at } => if let Some((s, i)) = self.live.and_then(|s| Some((s, self.inst(s)?))) {
                 let p = p.min(127);
@@ -180,9 +207,10 @@ impl Engine {
     /// Starts every note between two beats.
     fn trigger(&mut self, to: f64) {
         for k in 0..self.plan.strips.len() {
-            let (slot, inst) = (self.plan.strips[k].slot, self.plan.strips[k].inst);
+            let (slot, inst) = (self.plan.strips[k].slot, self.plan.strips[k].sound);
             while let Some(n) = self.plan.strips[k].notes.get(self.channels[slot].cursor).copied().filter(|n| n.s < to - 1e-9) {
                 self.channels[slot].cursor += 1;
+                if self.still { continue; }
                 let left = self.plan.tempo.seconds(n.s, n.s + n.d) * self.rate as f64;
                 self.note(slot, inst, n.p, n.v, n.x, Some(left as i64));
             }
@@ -222,6 +250,9 @@ impl Engine {
 
     pub fn process(&mut self, out: &mut [f32]) {
         while let Some(m) = self.shared.inbox.pop() { self.handle(m); }
+        // Ten marks a second are plenty: the beat moves evenly in between.
+        self.marked += out.len() / 2;
+        if self.recording && self.marked as f32 > self.rate * 0.1 { self.marked = 0; let now = Instant::now(); let _ = self.shared.marks.push((now, self.heard(now))); }
         for block in out.chunks_mut(CHUNK * 2) { self.chunk(block); }
         self.shared.pos.store(self.pos.to_bits(), Relaxed);
         self.shared.playing.store(self.state != State::Stopped, Relaxed);

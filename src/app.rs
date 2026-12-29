@@ -3,7 +3,9 @@ use crate::agents::Agents;
 use crate::audio::{self, Stream};
 use crate::engine::{Engine, Msg, Played, Shared, Slots, bounce, wav};
 use crate::song::{By, Done, Note, Res, Song};
-use crate::{MAX_TRACKS, midi};
+use crate::history::{self, write};
+use crate::hum::{self, Ear};
+use crate::{MAX_TRACKS, fonts, midi, theory};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -13,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
-struct Step { song: Song, label: String, group: Option<String> }
+#[derive(Clone)]
+struct Step { song: Arc<Song>, label: String, group: Option<String> }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,14 +28,40 @@ pub struct Settings {
     pub share_audio: bool, pub device: Option<String>,
     /// Whether the computer keyboard plays notes and the on-screen piano shows.
     pub keys: bool, pub last: Option<String>,
+    pub mic: Option<String>,
+    /// Plays the song while the user hums. Without headphones the microphone would hear it too.
+    pub hum_song: bool,
 }
-impl Default for Settings { fn default() -> Self { Settings { metronome: true, count_in: 1, grid: 0.25, share_audio: false, device: None, keys: false, last: None } } }
+impl Default for Settings { fn default() -> Self { Settings { metronome: true, count_in: 1, grid: 0.25, share_audio: false, device: None, keys: false, last: None, mic: None, hum_song: false } } }
 
-struct Recording { track: String, start: f64, cycle: Option<f64>, events: Vec<Played> }
+struct Recording { track: String, start: f64, cycle: Option<f64>, events: Vec<Played>, hum: Option<Humming> }
+/// A microphone listening to a hummed tune. Its sound is never written anywhere, only the notes found in it.
+struct Humming { mic: Option<audio::Mic>, ear: Arc<Mutex<Ear>>, marks: Vec<(Instant, f64)>, last: Option<u8> }
+impl Humming {
+    fn notes(self, key: Option<theory::Key>) -> Vec<Played> {
+        drop(self.mic);
+        let ear = self.ear.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(began) = ear.began else { return vec![] };
+        let at = |secs: f64| hum::beat(&self.marks, began + Duration::from_secs_f64(secs.max(0.0)));
+        hum::transcribe(&ear.sound, ear.rate, key.as_ref()).iter().filter_map(|n| Some([Played { on: true, p: n.p, v: n.v, beat: at(n.start)? }, Played { on: false, p: n.p, v: 0, beat: at(n.end)? }])).flatten().collect()
+    }
+}
+/// Sung notes run into each other more than they mean to: close small gaps, end on the grid, one note at a time.
+fn settle(notes: &mut Vec<Note>, grid: f64) {
+    if grid > 0.0 { for n in notes.iter_mut() { n.d = ((n.d / grid).round() * grid).max(grid); } }
+    notes.dedup_by(|b, a| { let same = b.s - a.s < 0.02; if same && b.d > a.d { *a = *b; } same });
+    for i in 1..notes.len() { let next = notes[i].s; let n = &mut notes[i - 1]; if next - (n.s + n.d) < 0.3 { n.d = next - n.s; } }
+}
+
+/// What the window has selected: a track, blocks, and maybe a stretch of bars across some tracks.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Selection { track: Option<String>, clip: Option<String>, clips: Vec<String>, range: Option<(f64, f64)>, tracks: Vec<String> }
 
 struct Inner { song: Song, file: String, undo: Vec<Step>, redo: Vec<Step>, slots: Slots, armed: Option<String>, settings: Settings, rec: Option<Recording>, cue: f64, dirty: bool, was_playing: bool,
-    /// What the window has selected: a track, and maybe a clip.
-    selected: (Option<String>, Option<String>), take: Option<String>, news: News }
+    selected: Selection, take: Option<String>, news: News,
+    /// The version last saved or opened, and whether the undo history has changed since it was last written.
+    version: Option<String>, past: bool }
 
 /// Who changed what lately, so an agent can be told what happened behind its back. The user is "".
 #[derive(Default)]
@@ -98,10 +127,11 @@ pub fn takes(events: &[Played], cycle: Option<f64>, bar: f64, grid: f64, end: f6
 impl App {
     pub fn new(dir: PathBuf) -> Arc<App> {
         let _ = std::fs::create_dir_all(&dir);
+        fonts::scan(&dir.join("sounds"));
         let settings: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = Arc::new(App {
             shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
-            inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: (None, None), take: None, news: News::default() }), dir,
+            inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: Selection::default(), take: None, news: News::default(), version: None, past: false }), dir,
         });
         if let Some(id) = &settings.last { let _ = app.open(id, ""); }
         app
@@ -113,12 +143,13 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             if sound { app.open_audio(); } else { *app.stream.lock().unwrap() = Some(audio::open_silent(Engine::new(app.shared.clone()))); let mut i = app.inner(); app.plan(&mut i); }
-            let (mut saved, mut checked) = (Instant::now(), Instant::now());
+            let (mut saved, mut checked, mut kept) = (Instant::now(), Instant::now(), Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(33));
                 app.pump();
                 app.agents.lock().unwrap().expire();
                 if saved.elapsed() > Duration::from_secs(1) { saved = Instant::now(); app.save(); }
+                if kept.elapsed() > Duration::from_secs(30) { kept = Instant::now(); app.keep_history(); }
                 if app.sound.load(Relaxed) && checked.elapsed() > Duration::from_secs(2) {
                     checked = Instant::now();
                     if app.stream.lock().unwrap().as_ref().is_none_or(|s| s.stats.lost.load(Relaxed)) { app.open_audio(); }
@@ -159,14 +190,14 @@ impl App {
     fn song_message(&self, i: &Inner, by: Option<By>, id: Option<&str>) -> Value {
         json!({ "t": "song", "song": i.song, "undo": i.undo.last().map(|s| &s.label), "redo": i.redo.last().map(|s| &s.label), "armed": i.armed, "by": by, "id": id })
     }
-    fn changed(&self, i: &mut Inner, by: Option<By>, id: Option<&str>) { i.dirty = true; self.plan(i); self.tell(self.song_message(i, by, id)); }
+    fn changed(&self, i: &mut Inner, by: Option<By>, id: Option<&str>) { i.dirty = true; i.past = true; self.plan(i); self.tell(self.song_message(i, by, id)); }
 
     pub fn state(&self) -> Value {
         let i = self.inner();
         let mut v = self.song_message(&i, None, None);
         v["settings"] = json!(i.settings); v["file"] = json!(i.file); v["audio"] = self.audio(); v["inputs"] = json!(*self.inputs.lock().unwrap());
         v["pos"] = json!(self.shared.position()); v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "luna.exe" } else { "luna" }).display().to_string()).unwrap_or_default());
-        v["instruments"] = crate::instruments::INSTRUMENTS.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "about": x.about })).collect();
+        v["instruments"] = instruments();
         v["drums"] = crate::instruments::DRUMS.iter().map(|d| json!({ "name": d.0, "p": d.1 })).collect();
         v
     }
@@ -187,7 +218,7 @@ impl App {
         i.redo.clear();
         if group.is_some() && i.undo.last().is_some_and(|s| s.group.as_deref() == group) { return; }
         let label = if by == By::Ai { format!("{} changes", self.agents.lock().unwrap().name(group.unwrap_or(""))) } else { name.replace('_', " ") };
-        i.undo.push(Step { song: before, label, group: group.map(str::to_string) });
+        i.undo.push(Step { song: Arc::new(before), label, group: group.map(str::to_string) });
         if i.undo.len() > 200 { i.undo.remove(0); }
     }
 
@@ -199,7 +230,7 @@ impl App {
                 let mut i = self.inner();
                 let step = if name == "undo" { i.undo.pop() } else { i.redo.pop() }.ok_or(format!("Nothing to {name}."))?;
                 let label = step.label.clone();
-                let back = Step { song: std::mem::replace(&mut i.song, step.song), label: step.label, group: None };
+                let back = Step { song: Arc::new(std::mem::replace(&mut i.song, Arc::unwrap_or_clone(step.song))), label: step.label, group: None };
                 if name == "undo" { i.redo.push(back) } else { i.undo.push(back) }
                 i.news.add("", format!("{} {}.", if name == "undo" { "Undid" } else { "Redid" }, label));
                 self.changed(&mut i, None, None);
@@ -214,12 +245,25 @@ impl App {
                 if !l.on && from >= i.song.end() { from = 0.0; }
                 i.cue = from;
                 self.shared.send(Msg::Metronome(false));
+                self.shared.send(Msg::Quiet(false));
                 self.shared.send(Msg::Play(from));
                 ok("Playing.")
             }
             "stop" => { self.stop(); ok("Stopped.") }
             "seek" => { let mut i = self.inner(); i.cue = a["to"].as_f64().unwrap_or(0.0).max(0.0); if i.rec.is_none() { self.shared.send(Msg::Seek(i.cue)); } ok("Moved.") }
-            "record" => self.record(a["track"].as_str(), a["count_in"].as_u64()),
+            "record" => self.record(a["track"].as_str(), a["count_in"].as_u64(), None),
+            "hum" => {
+                // Only the person at the window may open their microphone.
+                if by != By::User { return Err("Only the user can start humming. Ask them to press Hum in Luna's window.".into()); }
+                if self.recording() { return ok("Already recording."); }
+                let ear = Arc::<Mutex<Ear>>::default();
+                let e = ear.clone();
+                let mic = audio::listen(self.settings().mic, false, move |x, rate, at| e.lock().unwrap_or_else(|e| e.into_inner()).hear(x, rate, at))?;
+                self.hum(a["track"].as_str(), ear, Some(mic))
+            }
+            "save_version" => { let v = self.save_version(a["name"].as_str(), who(group))?; Ok(Done { text: format!("Saved this as the version \"{}\".", v.1), id: Some(v.0) }) }
+            "open_version" => self.open_version(a["id"].as_str().unwrap_or(""), by, group),
+            "delete_version" => { if by != By::User { return Err("Only the user can delete a version.".into()); } let file = self.inner().file.clone(); history::delete_version(&self.dir, &file, a["id"].as_str().unwrap_or(""))?; ok("Deleted that version.") }
             "arm" => {
                 let mut i = self.inner();
                 if i.rec.is_some() { return ok("Recording."); } // the instrument stays put until the take is done
@@ -243,14 +287,16 @@ impl App {
                 if reopen && self.stream.lock().unwrap().as_ref().is_none_or(|s| s.info.device != "Silent") { self.open_audio(); }
                 ok("Saved.")
             }
-            "new_song" => { self.stop(); self.save(); self.load(Song::default(), stamp(), who(group)); ok("Started a new song.") }
-            "open_song" => { self.stop(); self.save(); self.open(a["id"].as_str().unwrap_or(""), who(group))?; ok("Opened.") }
+            "new_song" => { self.stop(); self.save(); self.keep_history(); self.load(Song::default(), stamp(), who(group)); ok("Started a new song.") }
+            "open_song" => { self.stop(); self.save(); self.keep_history(); self.open(a["id"].as_str().unwrap_or(""), who(group))?; ok("Opened.") }
             "songs" => Err("Use the song list.".into()),
             _ => self.edit(name, a, by, group),
         }
     }
 
-    fn record(&self, track: Option<&str>, count_in: Option<u64>) -> Res<Done> {
+    /// Records a tune that `ear` hears.
+    pub fn hum(&self, track: Option<&str>, ear: Arc<Mutex<Ear>>, mic: Option<audio::Mic>) -> Res<Done> { self.record(track, None, Some(Humming { mic, ear, marks: vec![], last: None })) }
+    fn record(&self, track: Option<&str>, count_in: Option<u64>, hum: Option<Humming>) -> Res<Done> {
         let mut i = self.inner();
         if i.rec.is_some() { return Ok("Already recording.".to_string().into()); }
         if let Some(t) = track {
@@ -258,13 +304,19 @@ impl App {
             i.armed = Some(id);
         }
         let track = i.armed.clone().ok_or("Pick a track to record on first.")?;
+        let humming = hum.is_some();
+        if humming && i.song.tracks.iter().any(|t| t.id == track && crate::instruments::is_drums(&t.instrument)) { return Err("A drum track cannot sing. Pick or add an instrument for your tune first.".into()); }
         let (bar, l) = (i.song.bar(), i.song.looping);
         let start = if l.on { l.start } else { (i.cue / bar + 1e-6).floor() * bar };
-        i.rec = Some(Recording { track: track.clone(), start, cycle: l.on.then_some(l.end - l.start), events: vec![] });
+        i.rec = Some(Recording { track: track.clone(), start, cycle: l.on.then_some(l.end - l.start), events: vec![], hum });
         i.cue = start;
         while self.shared.played.pop().is_some() {}
+        while self.shared.marks.pop().is_some() {}
         self.shared.send(Msg::Live(i.slots.slot(&track)));
-        self.shared.send(Msg::Metronome(i.settings.metronome));
+        // A hummer who cannot hear the song needs the click to keep time.
+        let quiet = humming && !i.settings.hum_song;
+        self.shared.send(Msg::Quiet(quiet));
+        self.shared.send(Msg::Metronome(i.settings.metronome || quiet));
         self.shared.send(Msg::Record(start, count_in.map_or(i.settings.count_in, |c| c.min(4) as u32) as f64 * bar));
         self.shared.recording.store(true, Relaxed);
         self.tell(json!({ "t": "armed", "armed": i.armed }));
@@ -282,12 +334,24 @@ impl App {
         i.was_playing = false;
         let Some(mut r) = i.rec.take() else { return };
         while let Some(p) = self.shared.played.pop() { r.events.push(p); }
+        self.shared.send(Msg::Quiet(false));
+        let hummed = r.hum.is_some();
+        if let Some(mut h) = r.hum.take() {
+            while let Some(m) = self.shared.marks.pop() { h.marks.push(m); }
+            let (key, lost) = (theory::parse_key(&i.song.key), h.mic.as_ref().is_some_and(|m| m.lost.load(Relaxed)));
+            // Finding the notes can take a moment, and the rest of Luna should not wait for it.
+            drop(i);
+            r.events = h.notes(key);
+            i = self.inner();
+            if lost { self.tell(json!({ "t": "note", "text": "The microphone was disconnected, so only what came before it was kept." })); }
+        }
         let end = r.events.last().map_or(0.0, |e| e.beat + 0.5);
-        let (t, length) = takes(&r.events, r.cycle, i.song.bar(), i.settings.grid, end);
-        if t.is_empty() { self.tell(json!({ "t": "note", "text": "Nothing was played, so nothing was recorded." })); return; }
+        let (mut t, length) = takes(&r.events, r.cycle, i.song.bar(), i.settings.grid, end);
+        if hummed { for t in &mut t { settle(t, i.settings.grid); } }
+        if t.is_empty() { self.tell(json!({ "t": "note", "text": if hummed { "No tune was heard. Hum a little louder, or closer to the microphone." } else { "Nothing was played, so nothing was recorded." } })); return; }
         let before = i.song.clone();
-        if let Ok(d) = i.song.run("add_recording", &json!({ "track": r.track, "start": r.start, "length": length, "takes": t }), By::User) {
-            self.push(&mut i, before, "recording", By::User, None);
+        if let Ok(d) = i.song.run("add_recording", &json!({ "track": r.track, "start": r.start, "length": length, "takes": t, "name": if hummed { "Humming" } else { "Recording" } }), By::User) {
+            self.push(&mut i, before, if hummed { "humming" } else { "recording" }, By::User, None);
             i.take = d.id.clone();
             let track = i.song.tracks.iter().find(|t| t.id == r.track).map_or(String::new(), |t| t.name.clone());
             i.news.add("", format!("Recorded clip {} on \"{track}\".", d.id.as_deref().unwrap_or("")));
@@ -299,18 +363,26 @@ impl App {
         let mut i = self.inner();
         let mut fresh = vec![];
         while let Some(p) = self.shared.played.pop() { if let Some(r) = &mut i.rec { r.events.push(p); fresh.push(json!([p.on, p.p, p.v, p.beat])); } }
+        let mut voice = Value::Null;
+        if let Some(h) = i.rec.as_mut().and_then(|r| r.hum.as_mut()) {
+            while let Some(m) = self.shared.marks.pop() { h.marks.push(m); }
+            let (p, level) = h.ear.lock().unwrap_or_else(|e| e.into_inner()).now();
+            voice = json!([p.map(theory::pitch_name), r3(level)]);
+            // Show each new pitch where it was sung. The real notes are worked out at the end.
+            if p != h.last { h.last = p; if let (Some(p), Some(b)) = (p, hum::beat(&h.marks, Instant::now() - Duration::from_millis(60))) { fresh.push(json!([true, p, 90, b])); } }
+        }
         let playing = self.shared.playing.load(Relaxed);
         if i.was_playing && !playing && i.rec.is_none() { self.shared.send(Msg::Seek(i.cue)); } // reached the end by itself
         let was = std::mem::replace(&mut i.was_playing, playing);
         if self.clients.load(Relaxed) == 0 { return; }
         let levels: Vec<Value> = i.song.tracks.iter().filter_map(|t| { let s = i.slots.slot(&t.id)?; Some(json!([t.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) }).collect();
         let master = [r3(self.shared.level(MAX_TRACKS)), r3(f32::from_bits(self.shared.squeeze[MAX_TRACKS].load(Relaxed)))];
-        if !playing && !was && master[0] == 0.0 && fresh.is_empty() && levels.iter().all(|l| l[1] == 0.0) { return; }
-        self.tell(json!({ "t": "pos", "pos": self.shared.position(), "bpm": i.song.tempo().bpm(self.shared.position()), "playing": playing, "recording": i.rec.is_some(), "counting": self.shared.counting.load(Relaxed), "levels": levels, "master": master, "fresh": fresh }));
+        if !playing && !was && master[0] == 0.0 && fresh.is_empty() && voice.is_null() && levels.iter().all(|l| l[1] == 0.0) { return; }
+        self.tell(json!({ "t": "pos", "pos": self.shared.position(), "bpm": i.song.tempo().bpm(self.shared.position()), "playing": playing, "recording": i.rec.is_some(), "counting": self.shared.counting.load(Relaxed), "levels": levels, "master": master, "fresh": fresh, "voice": voice }));
     }
 
     // ---- Working with agents
-    pub fn select(&self, track: Option<&str>, clip: Option<&str>) { self.inner().selected = (track.map(Into::into), clip.map(Into::into)); }
+    pub fn select(&self, what: &Value) { self.inner().selected = serde_json::from_value(what.clone()).unwrap_or_default(); }
     pub fn news_count(&self) -> u64 { self.inner().news.count }
     pub fn recording(&self) -> bool { self.inner().rec.is_some() }
 
@@ -320,8 +392,13 @@ impl App {
         let at = |b: f64| (b / i.song.bar() + 1e-6).floor() + 1.0;
         let mut o = match (i.rec.is_some(), self.shared.playing.load(Relaxed)) { (true, _) => "The user is recording".to_string(), (_, true) => format!("Playing, at bar {}", at(self.shared.position())), _ => format!("Stopped, cursor at bar {}", at(i.cue)) };
         if self.clients.load(Relaxed) == 0 { o += ". Luna's window is closed, so the user is not watching"; }
-        if let Some(t) = i.selected.0.as_ref().and_then(|s| i.song.tracks.iter().find(|t| t.id == *s)) { o += &format!(". Selected track: {} \"{}\"", t.id, t.name); }
-        if let Some(c) = i.selected.1.as_ref().and_then(|s| i.song.clips.iter().find(|c| c.id == *s)) { o += &format!(". Selected clip: {} \"{}\"", c.id, c.name); }
+        let sel = &i.selected;
+        if let Some(t) = sel.track.as_ref().and_then(|s| i.song.tracks.iter().find(|t| t.id == *s)) { o += &format!(". Selected track: {} \"{}\"", t.id, t.name); }
+        let blocks: Vec<String> = i.song.clips.iter().filter(|c| sel.clips.contains(&c.id) || sel.clip.as_ref() == Some(&c.id)).map(|c| format!("{} \"{}\"", c.id, c.name)).collect();
+        if let Some((a, b)) = sel.range {
+            let names: Vec<String> = i.song.tracks.iter().filter(|t| sel.tracks.contains(&t.id)).map(|t| format!("{} \"{}\"", t.id, t.name)).collect();
+            if !names.is_empty() { o += &format!(". SELECTED: bars {}-{} (from_bar {}, bars {}) on {}. \"This\" and \"here\" mean that stretch and nothing outside it", at(a), at(b) - 1.0, at(a), at(b) - at(a), if names.len() == i.song.tracks.len() { "every track".into() } else { names.join(", ") }); }
+        } else if !blocks.is_empty() { o += &format!(". Selected clip{}: {}", if blocks.len() > 1 { "s" } else { "" }, blocks.join(", ")); }
         if let Some(c) = i.take.as_ref().filter(|t| i.song.clips.iter().any(|c| c.id == **t)) { o += &format!(". Last recording: {c}"); }
         o + "."
     }
@@ -357,7 +434,7 @@ impl App {
         if i.undo.is_empty() { return Err("There is nothing to undo.".into()); }
         if i.undo.last().is_none_or(|s| s.group.as_deref().is_none_or(|g| who(Some(g)) != me)) { return Err("The last change is not yours, so it was left alone.".into()); }
         let step = i.undo.pop().unwrap();
-        let back = Step { song: std::mem::replace(&mut i.song, step.song), label: step.label, group: None };
+        let back = Step { song: Arc::new(std::mem::replace(&mut i.song, Arc::unwrap_or_clone(step.song))), label: step.label, group: None };
         i.redo.push(back);
         i.news.add(me, "Took back its last change.".into());
         self.changed(&mut i, Some(By::Ai), None);
@@ -381,12 +458,83 @@ impl App {
             Err(e) => self.tell(json!({ "t": "note", "text": format!("The song could not be saved: {e}") })),
         }
     }
+    /// Writes the undo history down, so it is still there after Luna closes.
+    pub fn keep_history(&self) {
+        let (file, undo, redo) = {
+            let mut i = self.inner();
+            if !std::mem::take(&mut i.past) { return; }
+            let plain = |v: &[Step]| v.iter().map(|s| (s.label.clone(), s.song.clone())).collect::<Vec<_>>();
+            (i.file.clone(), plain(&i.undo), plain(&i.redo))
+        };
+        history::keep(&self.dir, &file, &undo, &redo);
+    }
+    /// Everything that has to be on disk before Luna goes away.
+    pub fn close(&self) { self.stop(); self.save(); self.keep_history(); }
+
+    // ---- Versions
+    pub fn versions(&self) -> Value {
+        let (song, file) = { let i = self.inner(); (i.song.clone(), i.file.clone()) };
+        history::versions(&self.dir, &file).iter().map(|v| json!({ "id": v.id, "name": v.name, "when": v.when / 1000, "by": if v.by.is_empty() { String::new() } else { self.agents.lock().unwrap().name(&v.by) }, "current": history::same(&v.song, &song), "bars": (v.song.end() / v.song.bar()).ceil(), "tracks": v.song.tracks.len() })).collect()
+    }
+    fn save_version(&self, name: Option<&str>, by: &str) -> Res<(String, String)> {
+        let mut i = self.inner();
+        if i.song.tracks.is_empty() { return Err("There is nothing to save yet.".into()); }
+        let name = name.map(|n| n.trim().chars().take(60).collect::<String>()).filter(|n| !n.is_empty());
+        let name = name.unwrap_or_else(|| { let all = history::versions(&self.dir, &i.file); (all.len() + 1..).map(|n| format!("Version {n}")).find(|n| all.iter().all(|v| v.name != *n)).unwrap() });
+        let v = history::save_version(&self.dir, &i.file, &name, by, &i.song)?;
+        i.version = Some(name.clone());
+        i.news.add(by, format!("Saved the version \"{name}\"."));
+        Ok((v.id, name))
+    }
+    /// Switches to another version, in the middle of playing if need be. What was there before is kept as a version too.
+    fn open_version(&self, id: &str, by: By, group: Option<&str>) -> Res<Done> {
+        if self.recording() { return Err("Stop recording first.".into()); }
+        let mut i = self.inner();
+        let all = history::versions(&self.dir, &i.file);
+        let v = all.iter().find(|v| v.id == id).or_else(|| all.iter().find(|v| v.name.eq_ignore_ascii_case(id))).ok_or("That version could not be found.")?;
+        if history::same(&v.song, &i.song) { i.version = Some(v.name.clone()); return Ok(format!("\"{}\" is what is open now.", v.name).into()); }
+        let mut kept = String::new();
+        if !i.song.tracks.is_empty() && !all.iter().any(|v| history::same(&v.song, &i.song)) {
+            let name = match &i.version { Some(n) => format!("{}, edited", n.trim_end_matches(", edited")), None => "Before switching".into() };
+            history::save_version(&self.dir, &i.file, &name, who(group), &i.song)?;
+            kept = format!(" What was open is kept as \"{name}\".");
+        }
+        let before = i.song.clone();
+        // The loop stays put, so two versions can be compared over the same bars.
+        i.song = Song { title: before.title.clone(), looping: before.looping, next_id: before.next_id.max(v.song.next_id), ..v.song.clone() };
+        i.version = Some(v.name.clone());
+        self.push(&mut i, before, "switching version", by, group);
+        i.news.add(who(group), format!("Switched to the version \"{}\".", v.name));
+        self.changed(&mut i, None, None);
+        Ok(format!("Switched to \"{}\".{kept}", v.name).into())
+    }
+
+    // ---- Sound packs
+    /// Copies a SoundFont next to the songs and makes its instruments available.
+    pub fn add_sounds(&self, path: &Path) -> Res<String> {
+        let list = fonts::look(path)?;
+        let dir = self.dir.join("sounds");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let (stem, size) = (path.file_stem().unwrap_or_default().to_string_lossy().to_string(), std::fs::metadata(path).map_err(|e| e.to_string())?.len());
+        // The same pack twice is one pack; a different one under the same name gets a number.
+        let to = (1..).map(|n| dir.join(if n == 1 { format!("{stem}.sf2") } else { format!("{stem} {n}.sf2") })).find(|p| *p == path || std::fs::metadata(p).map_or(true, |m| m.len() == size)).unwrap();
+        if to != path && !to.exists() { std::fs::copy(path, &to).map_err(|e| format!("The sounds could not be copied: {e}"))?; }
+        let id = fonts::add(&to)?;
+        { let mut i = self.inner(); self.plan(&mut i); } // a song may have been waiting for these sounds
+        self.tell(json!({ "t": "sounds", "instruments": instruments() }));
+        Ok(format!("Added {list} instruments from \"{}\". Their ids start with {id}:", to.file_stem().unwrap_or_default().to_string_lossy()))
+    }
+    pub fn sounds_folder(&self) -> PathBuf { self.dir.join("sounds") }
+
     fn load(&self, song: Song, file: String, who: &str) {
         let mut i = self.inner();
-        i.selected = (None, None); i.take = None;
+        i.selected = Selection::default(); i.take = None; i.version = None;
         i.news.add(who, format!("Opened the song \"{}\".", song.title));
         i.armed = song.tracks.first().map(|t| t.id.clone());
-        (i.song, i.file, i.cue) = (song, file, 0.0); i.undo.clear(); i.redo.clear(); i.dirty = false;
+        (i.song, i.file, i.cue) = (song, file, 0.0); i.dirty = false; i.past = false;
+        let (undo, redo) = history::recall(&self.dir, &i.file);
+        let steps = |v: Vec<history::Past>| v.into_iter().map(|(label, song)| Step { song, label, group: None }).collect();
+        (i.undo, i.redo) = (steps(undo), steps(redo));
         i.settings.last = Some(i.file.clone());
         self.keep_settings(&i);
         self.shared.send(Msg::Seek(0.0));
@@ -452,5 +600,9 @@ impl App {
 /// The author of a change: an agent's key, or "" for the user.
 fn who(group: Option<&str>) -> &str { group.filter(|g| g.contains('#')).and_then(|g| g.split('#').next()).unwrap_or("") }
 fn r3(x: f32) -> f64 { (x as f64 * 1000.0).round() / 1000.0 }
-/// Writes next to the old file first, so a crash never leaves half a song.
-fn write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> { let tmp = path.with_extension("tmp"); std::fs::write(&tmp, data)?; std::fs::rename(tmp, path) }
+/// Every instrument, built-in ones first, for the window's menu.
+fn instruments() -> Value {
+    let mut v: Vec<Value> = crate::instruments::INSTRUMENTS.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "about": x.about })).collect();
+    for (_, pack, list) in fonts::packs() { v.extend(list.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "pack": pack, "family": fonts::family(x) }))); }
+    v.into()
+}

@@ -20,7 +20,7 @@ pub fn help_for(t: &Tool) -> String {
             if kind == "object" && p["properties"].is_object() { list(o, p, &format!("{prefix}{k}.")); continue; }
             let about = p["description"].as_str().unwrap_or("");
             let choice = p["enum"].as_array().map_or(String::new(), |e| format!("one of {}", e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
-            let kind = match kind { "array" => "JSON list", "boolean" => "true or false", k => k };
+            let kind = match kind { "array" if p["items"]["type"] == "string" => "names, separated by commas", "array" => "JSON list", "boolean" => "true or false", k => k };
             let _ = writeln!(o, "  {prefix}{k}{} ({kind}) {about}{choice}", if need.contains(&k.as_str()) { "  required" } else { "" });
         }
     }
@@ -46,12 +46,15 @@ pub fn parse(t: &Tool, words: &[String]) -> Result<Value, String> {
             schema = inner(schema, k).ok_or_else(unknown)?;
             at = at.entry(k.clone()).or_insert_with(|| json!({})).as_object_mut().ok_or_else(unknown)?;
         }
-        let kind = inner(schema, &last).ok_or_else(unknown)?["type"].as_str().unwrap_or("string");
+        let found = inner(schema, &last).ok_or_else(unknown)?;
+        let kind = found["type"].as_str().unwrap_or("string");
         let v = match kind {
             "string" => json!(value),
             "boolean" => match value { "true" | "on" | "yes" | "1" => json!(true), "false" | "off" | "no" | "0" => json!(false), _ => return Err(format!("{key} must be true or false.")) },
             "integer" => json!(value.parse::<i64>().map_err(|_| format!("{key} must be a whole number."))?),
             "number" => json!(value.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| format!("{key} must be a number."))?),
+            // A plain list of names can be written with commas.
+            "array" if found["items"]["type"] == "string" && !value.trim_start().starts_with('[') => value.split(',').map(str::trim).filter(|x| !x.is_empty()).collect(),
             _ => serde_json::from_str(value).map_err(|_| format!("{key} must be JSON."))?,
         };
         at.insert(last, v);
