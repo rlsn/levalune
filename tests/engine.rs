@@ -97,7 +97,9 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     let load = took / (out.len() as f64 / 2.0 / SR) * 100.0;
     println!("24 tracks, 96 notes at once: {load:.0}% of real time");
     assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 0.9));
-    if !cfg!(debug_assertions) { assert!(load < 40.0, "{load}%"); }
+    // GitHub's shared machines are slow and busy, so there it only has to keep up.
+    let most = if std::env::var_os("CI").is_some() { 100.0 } else { 40.0 };
+    if !cfg!(debug_assertions) { assert!(load < most, "{load}%"); }
 }
 #[test] fn mute_and_stop_go_silent() {
     let mut s = one("pad", "0 4 C4,E4,G4 100"); s.run("update_track", &json!({ "track": "t1", "mute": true }), By::User).unwrap();
