@@ -185,3 +185,8 @@ fn track(i: &str) -> (&'static str, Value) { ("add_track", json!({ "instrument":
     assert!(err(&s, "move_clips", json!({ "clips": ids, "rows": -1 }), By::User).contains("no track there"));
     assert!(run(&s, &[("delete_clips", json!({ "clips": ids }))]).clips.is_empty());
 }
+#[test] fn copying_several_sections_keeps_their_names() {
+    let s = run(&new(), &[("set_song", json!({ "key": "A minor" })), track("piano"), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 4, "notes": "0 1 A4" })), ("set_sections", json!({ "sections": [{ "name": "Verse", "start_bar": 1, "bars": 2 }, { "name": "Chorus", "start_bar": 3, "bars": 2 }] })),
+        ("copy_section", json!({ "from_bar": 1, "bars": 4, "to_bar": 5, "transpose": 2 }))]);
+    assert_eq!(s.sections.iter().map(|x| (x.name.as_str(), x.start, x.length, x.key.as_str())).collect::<Vec<_>>(), [("Verse", 0.0, 8.0, ""), ("Chorus", 8.0, 8.0, ""), ("Verse", 16.0, 8.0, "B minor"), ("Chorus", 24.0, 8.0, "B minor")]);
+}

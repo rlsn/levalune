@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const ABOUT: &str = "Luna is a MIDI studio on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. If Luna is closed, the first call opens it. Before writing music for the first time in a conversation, call guide. Start each request with get_song: it also says what the user has selected and recorded last. Clips marked \"by the user\" are theirs: build around them. You cannot hear, so run check_song after writing pitched parts and measure_mix when balancing.";
+const ABOUT: &str = "Luna is a MIDI studio on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. If Luna is closed, the first call opens it. Before writing music for the first time in a conversation, call guide. Start each request with get_song: it also says what the user has selected and recorded last. When it says bars are SELECTED, requests mean just those bars. Clips marked \"by the user\" are theirs: build around them. To change some notes and leave the rest, use edit_notes. You cannot hear, so run check_song after writing pitched parts and measure_mix when balancing.";
 
 pub fn answer(m: &Value, call: impl Fn(&str, &Value) -> Result<String, String>) -> Option<Value> {
     let id = m.get("id")?.clone();

@@ -114,12 +114,14 @@ fn sections(song: &Song) -> Res<String> {
     });
     let tempo = song.tempo();
     let mut o = vec!["Loudness in LUFS, section by section. Tracks are measured alone.".to_string()];
-    for (((name, a, b), w), h) in list.iter().zip(&whole).zip(&heard) {
+    for (((name, a, b), w), mut h) in list.iter().zip(&whole).zip(heard) {
+        // A part that only rings on from the section before does not count as playing here.
+        h.retain(|h| song.track_notes(&h.id).iter().any(|n| n.s < b - 0.01 && n.s + n.d > a + 0.01));
         let part = |h: &listen::Heard| if h.measure.lufs < -69.0 { None } else { Some(format!("{} {:.1}", h.name, h.measure.lufs)) };
         let playing: Vec<String> = h.iter().filter_map(part).collect();
         o.push(format!("{name}, bars {}-{}: whole mix {}. {}", a / bar + 1.0, (b / bar).ceil(), if w.lufs < -69.0 { "silent".into() } else { format!("{:.1}, peak {:.1} dB, low {:.0}, mid {:.0}, high {:.0} dB", w.lufs, w.peak, w.bands[0], w.bands[1], w.bands[2]) }, if playing.is_empty() { "Nothing plays.".into() } else { playing.join(", ") }));
         let bar_at = |secs: f64| { let mut x = *a; while x < *b && tempo.seconds(*a, x + 0.5) <= secs { x += 0.5; } x / bar + 1.0 };
-        o.extend(listen::warnings(h, bar_at).iter().map(|w| format!("  - {w}")));
+        o.extend(listen::warnings(&h, bar_at).iter().map(|w| format!("  - {w}")));
     }
     Ok(o.join("\n"))
 }

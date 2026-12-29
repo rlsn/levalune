@@ -474,7 +474,7 @@ impl App {
     // ---- Versions
     pub fn versions(&self) -> Value {
         let (song, file) = { let i = self.inner(); (i.song.clone(), i.file.clone()) };
-        history::versions(&self.dir, &file).iter().map(|v| json!({ "id": v.id, "name": v.name, "when": v.when / 1000, "by": if v.by.is_empty() { String::new() } else { self.agents.lock().unwrap().name(&v.by) }, "current": history::same(&v.song, &song), "bars": (v.song.end() / v.song.bar()).ceil(), "tracks": v.song.tracks.len() })).collect()
+        history::versions(&self.dir, &file).iter().map(|v| json!({ "id": v.id, "name": v.name, "when": v.when / 1000, "by": if v.by.is_empty() { String::new() } else { self.agents.lock().unwrap().name(&v.by) }, "current": history::same(&v.song, &song), "bars": (v.song.end() / v.song.bar()).ceil() as u64, "tracks": v.song.tracks.len() })).collect()
     }
     fn save_version(&self, name: Option<&str>, by: &str) -> Res<(String, String)> {
         let mut i = self.inner();
@@ -522,7 +522,7 @@ impl App {
         let id = fonts::add(&to)?;
         { let mut i = self.inner(); self.plan(&mut i); } // a song may have been waiting for these sounds
         self.tell(json!({ "t": "sounds", "instruments": instruments() }));
-        Ok(format!("Added {list} instruments from \"{}\". Their ids start with {id}:", to.file_stem().unwrap_or_default().to_string_lossy()))
+        Ok(format!("Added {list} instrument(s) from \"{}\". Their ids start with {id}:", to.file_stem().unwrap_or_default().to_string_lossy()))
     }
     pub fn sounds_folder(&self) -> PathBuf { self.dir.join("sounds") }
 

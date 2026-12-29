@@ -781,13 +781,24 @@ impl Song {
             }
         }
         if copied == 0 { return Err(format!("There is nothing to copy in bars {}-{}.", a.from_bar, a.from_bar + a.bars - 1.0)); }
+        let said: Done = format!("Copied {copied} clip(s) to bars {}-{}{}.{}", self.at(to), self.at(last) - 1.0, if up != 0 { format!(", {up:+} semitones") } else { String::new() }, if skipped.is_empty() { String::new() } else { format!(" Left out, locked by the user: {}.", skipped.join(", ")) }).into();
         // Name the new part, in its new key, unless it already has a marker.
         if !self.sections.iter().any(|s| s.start < last - EPS && s.start + s.length > to + EPS) {
+            let inside: Vec<Section> = self.sections.iter().filter(|s| s.start > from - EPS && s.start + s.length < end + EPS).cloned().collect();
+            if inside.len() > 1 && a.name.is_none() {
+                // Several parts were copied, so each copy gets its own marker.
+                for k in 0..times { for s in &inside {
+                    let key = parse_key(self.key_at(s.start)).map(|k| k.up(up).name).filter(|k| *k != self.key).unwrap_or_default();
+                    self.sections.push(Section { name: s.name.clone(), start: round(s.start - from + to + len * k as f64), length: s.length, key });
+                } }
+                self.sections.sort_by(|a, b| a.start.total_cmp(&b.start));
+                return Ok(said);
+            }
             let old = self.sections.iter().find(|s| (s.start - from).abs() < EPS).map(|s| s.name.clone());
             let key = parse_key(self.key_at(from)).map(|k| k.up(up).name).filter(|k| *k != self.key).unwrap_or_default();
             if let Some(name) = a.name.map(|n| cut(&n, 30)).or(old) { self.sections.push(Section { name, start: to, length: round(last - to), key }); self.sections.sort_by(|a, b| a.start.total_cmp(&b.start)); }
         }
-        Ok(format!("Copied {copied} clip(s) to bars {}-{}{}.{}", self.at(to), self.at(last) - 1.0, if up != 0 { format!(", {up:+} semitones") } else { String::new() }, if skipped.is_empty() { String::new() } else { format!(" Left out, locked by the user: {}.", skipped.join(", ")) }).into())
+        Ok(said)
     }
 
     pub fn import(&mut self, file: crate::midi::File) -> Res<Done> {

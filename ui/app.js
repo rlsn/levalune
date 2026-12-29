@@ -221,6 +221,8 @@ function clipDown(e, c) {
   if (e.button) return;
   const add = e.shiftKey || e.ctrlKey || e.metaKey, edge = e.target.tagName === 'U';
   if (!add && !clips.has(c.id)) pickClip(c.id);
+  const toggle = () => { clips.has(c.id) ? clips.delete(c.id) : clips.add(c.id); sel = null; picked.clear(); clip = clips.has(c.id) ? c.id : [...clips][0] || null; if (clip) choose(C(clip).track); marks(); drawer(); };
+  if (e.shiftKey && !edge) return sweep(e, e.currentTarget.parentElement, song.tracks.indexOf(T(c.track)), toggle);
   const node = e.currentTarget, set = edge || !clips.has(c.id) ? [c] : [...clips].map(C), nodes = set.map((x) => document.querySelector(`[data-clip="${x.id}"]`)), row = (id) => song.tracks.findIndex((t) => t.id === id);
   const first = Math.min(...set.map((x) => x.start)), drums = (t) => t && inst(t.instrument).drums; let len = c.length, by = 0, rows = 0, dup = false;
   drag(e, (v, dx) => {
@@ -232,9 +234,8 @@ function clipDown(e, c) {
     set.forEach((x, i) => { const n = nodes[i], lane = lanes[row(x.track) + rows]; n.style.left = `${(x.start + by) * ppb}px`; if (n.parentElement !== lane) lane.append(n); });
   }, (v, moved) => {
     if (!moved) {
-      if (!add) { if (clips.size > 1) pickClip(c.id); return; }
-      clips.has(c.id) ? clips.delete(c.id) : clips.add(c.id); sel = null; picked.clear();
-      clip = clips.has(c.id) ? c.id : [...clips][0] || null; if (clip) choose(C(clip).track); marks(); return drawer();
+      if (add) toggle(); else if (clips.size > 1) pickClip(c.id);
+      return;
     }
     stale = true;
     if (edge) return cmd('update_clip', { clip: c.id, length: len });
@@ -243,13 +244,14 @@ function clipDown(e, c) {
 }
 // The track under a height on the screen, or -1.
 function trackAt(y) { return [...document.querySelectorAll('.track')].findIndex((n) => { const r = n.getBoundingClientRect(); return y >= r.top && y < r.bottom; }); }
-// Dragging over empty timeline marks a stretch of bars on one or more tracks. A plain click moves the cursor there.
-function laneDown(e, t) {
-  const lane = e.currentTarget, from = beatAt(e, lane), row = song.tracks.indexOf(t); choose(t.id); pickClip(null);
+// Dragging over empty timeline marks a stretch of bars on one or more tracks. With Shift it can start on a block. A plain click moves the cursor there.
+function laneDown(e, t) { choose(t.id); pickClip(null); sweep(e, e.currentTarget, song.tracks.indexOf(t), (at) => { if (!live.playing) seekTo(Math.floor(at / bar() + 0.02) * bar()); }); }
+function sweep(e, lane, row, click) {
+  const from = beatAt(e, lane);
   drag(e, (v) => {
-    const to = beatAt(v, lane), over = trackAt(v.clientY), end = over < 0 ? (v.clientY < lane.getBoundingClientRect().top ? 0 : song.tracks.length - 1) : over;
+    const to = beatAt(v, lane), over = trackAt(v.clientY), end = over < 0 ? (v.clientY < document.querySelector('.track').getBoundingClientRect().top ? 0 : song.tracks.length - 1) : over;
     markRange(Math.floor(Math.min(from, to) / bar() + 1e-6) * bar(), Math.ceil(Math.max(from, to) / bar() - 1e-6) * bar(), song.tracks.slice(Math.min(row, end), Math.max(row, end) + 1).map((x) => x.id));
-  }, (v, moved) => { if (!moved) { if (!live.playing) seekTo(Math.floor(from / bar() + 0.02) * bar()); } else tellSelection(); });
+  }, (v, moved) => { if (moved) tellSelection(); else click(from); });
 }
 function markRange(from, to, tracks) {
   sel = { from, to: Math.max(to, from + bar()), tracks }; clip = null; picked.clear();
@@ -336,7 +338,7 @@ function clipTools() {
   if (sel || many) {
     const x = sel && barsOf(), last = sel && x.from_bar + x.bars - 1, names = sel?.tracks.map((t) => T(t).name), on = sel && (names.length === song.tracks.length && names.length > 1 ? 'every track' : names.length > 2 ? `${names.length} tracks` : names.join(' and '));
     const what = sel ? `${x.bars === 1 ? `Bar ${x.from_bar}` : `Bars ${x.from_bar} to ${last}`} on ${on}` : `${clips.size} blocks`;
-    if (!tab) n.replaceChildren(el('span', { textContent: what }), sel && b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to })), b('Duplicate', 'Ctrl+D', duplicate), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
+    if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to }))] : []), b('Duplicate', 'Ctrl+D', duplicate), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
       b('Ask your agent', 'Copy a request about just this', () => copy(sel ? `In Luna, take the bars I selected (${x.from_bar} to ${last} on ${names.join(', ')}) and ` : `In Luna, take the clips I selected (${[...clips].join(', ')}) and `)));
     if (!c) return [];
   }
@@ -496,7 +498,7 @@ function menu(anchor, ...kids) { const m = $('menu'); m.replaceChildren(...kids.
 const shut = () => $('menu').hidePopover();
 const item = (text, sub, f) => el('button', { onclick: () => { shut(); f(); } }, text, sub ? el('small', { textContent: sub }) : null);
 function instruments(anchor, f) {
-  const list = el('div'), find = el('input', { type: 'search', placeholder: 'Search instruments', 'aria-label': 'Search instruments', oninput: () => fill(find.value) }), row = (i, sub) => item(i.label, sub, () => f(i.id)), packs = [...new Set(S.instruments.map((i) => i.pack).filter(Boolean))];
+  const list = el('div'), find = el('input', { type: 'search', placeholder: `Search ${S.instruments.length} instruments`, 'aria-label': 'Search instruments', oninput: () => fill(find.value) }), row = (i, sub) => item(i.label, sub, () => f(i.id)), packs = [...new Set(S.instruments.map((i) => i.pack).filter(Boolean))];
   // Closed groups keep a few hundred names out of the way until somebody looks for them.
   const group = (name, all) => el('details', { name: 'family' }, el('summary', { textContent: name }), ...all.map((i) => row(i)));
   const fill = (q) => {
@@ -558,6 +560,7 @@ $('file').onchange = (e) => { bring(e.target.files[0]); e.target.value = ''; };
 addEventListener('dragover', (e) => e.preventDefault()); addEventListener('drop', (e) => { e.preventDefault(); bring(e.dataTransfer.files[0]); });
 document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { tab = b.dataset.tab; render(); }; }); $('shut').onclick = () => { tab = null; render(); };
 $('scroll').addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - $('scroll').getBoundingClientRect().left - HEAD); } }, { passive: false });
+$('grid').addEventListener('pointerdown', (e) => { const lane = [...document.querySelectorAll('.lane')].at(-1); if (e.button || !lane || !['grid', 'add'].some((n) => e.target.id === n || e.target.className === n)) return; pickClip(null); sweep(e, lane, song.tracks.length - 1, () => {}); });
 $('grid').addEventListener('dblclick', (e) => { const h = e.target.closest('.track .head'); if (h && !e.target.closest('input, button')) { tab = 'sound'; render(); } });
 addEventListener('resize', render);
 $('starters').append(...[['piano', 'Piano'], ['guitar', 'Guitar'], ['pad', 'Pad'], ['bass', 'Bass guitar'], ['kit808', '808 drums'], ['kitrock', 'Rock drums']].map(([id, n]) => el('button', { textContent: n, onclick: () => cmd('add_track', { instrument: id }) })), el('button', { textContent: 'More instruments', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id })) }), el('button', { textContent: 'Hum a tune', onclick: hum }), el('button', { textContent: 'Import MIDI', onclick: () => $('file').click() }));
