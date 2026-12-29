@@ -38,14 +38,14 @@ struct Recording { track: String, start: f64, cycle: Option<f64>, events: Vec<Pl
 /// A microphone listening to a hummed tune. Its sound is never written anywhere, only the notes found in it.
 struct Humming { mic: Option<audio::Mic>, ear: Arc<Mutex<Ear>>, marks: Vec<(Instant, f64)>, last: Option<u8> }
 impl Humming {
-    fn notes(self, key: Option<theory::Key>, bpm: f64) -> Vec<Played> {
+    fn notes(self, key: Option<theory::Key>, bpm: f64, wireless: Option<f64>) -> Vec<Played> {
         drop(self.mic);
         let ear = self.ear.lock().unwrap_or_else(|e| e.into_inner());
         let Some(began) = ear.began else { return vec![] };
         let at = |secs: f64| hum::beat(&self.marks, began + Duration::from_secs_f64(secs.max(0.0)));
         let mut out: Vec<Played> = hum::transcribe(&ear.sound, ear.rate, key.as_ref()).iter().filter_map(|n| Some([Played { on: true, p: n.p, v: n.v, beat: at(n.start)? }, Played { on: false, p: n.p, v: 0, beat: at(n.end)? }])).flatten().collect();
         // The whole tune moves together, so its own rhythm stays as it was sung.
-        let late = hum::lag(&out.iter().filter(|e| e.on).map(|e| e.beat).collect::<Vec<_>>(), 60.0 / bpm);
+        let late = hum::lag(&out.iter().filter(|e| e.on).map(|e| e.beat).collect::<Vec<_>>(), 60.0 / bpm, wireless);
         for e in &mut out { e.beat -= late; }
         out
     }
@@ -87,7 +87,7 @@ pub struct App {
     pub shared: Arc<Shared>, pub tx: broadcast::Sender<String>, pub clients: AtomicUsize, pub agents: Mutex<Agents>,
     /// Opens the window, when this Luna is able to have one.
     pub window: OnceLock<Box<dyn Fn() + Send + Sync>>, sound: AtomicBool, shown: AtomicBool,
-    inner: Mutex<Inner>, stream: Mutex<Option<Stream>>, audio_error: Mutex<String>, pub inputs: Mutex<Vec<String>>, dir: PathBuf,
+    inner: Mutex<Inner>, opening: Mutex<()>, stream: Mutex<Option<Stream>>, audio_error: Mutex<String>, pub inputs: Mutex<Vec<String>>, dir: PathBuf,
 }
 
 fn stamp() -> String { format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())) }
@@ -136,7 +136,7 @@ impl App {
         fonts::scan(&dir.join("sounds"));
         let settings: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = Arc::new(App {
-            shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
+            shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), opening: Mutex::default(), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
             inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: Selection::default(), take: None, news: News::default(), version: None, past: false, told: (false, false) }), dir,
         });
         if let Some(id) = &settings.last { let _ = app.open(id, ""); }
@@ -149,19 +149,34 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             if sound { app.open_audio(); } else { *app.stream.lock().unwrap() = Some(audio::open_silent(Engine::new(app.shared.clone()))); let mut i = app.inner(); app.plan(&mut i); }
-            let (mut saved, mut checked, mut kept) = (Instant::now(), Instant::now(), Instant::now());
+            let (mut saved, mut kept) = (Instant::now(), Instant::now());
+            if sound || app.window.get().is_some() { let app = app.clone(); std::thread::spawn(move || app.follow_devices()); }
             loop {
                 std::thread::sleep(Duration::from_millis(33));
                 app.pump();
                 app.agents.lock().unwrap().expire();
                 if saved.elapsed() > Duration::from_secs(1) { saved = Instant::now(); app.save(); }
                 if kept.elapsed() > Duration::from_secs(30) { kept = Instant::now(); app.keep_history(); }
-                if app.sound.load(Relaxed) && checked.elapsed() > Duration::from_secs(2) {
-                    checked = Instant::now();
-                    if app.stream.lock().unwrap().as_ref().is_none_or(|s| s.stats.lost.load(Relaxed)) { app.open_audio(); }
-                }
             }
         });
+    }
+    /// Keeps the sound where the user expects it as headphones come and go, and the lists in Settings up to date.
+    fn follow_devices(self: Arc<Self>) {
+        let mut seen: Option<(Vec<audio::Device>, Vec<audio::Device>)> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if self.clients.load(Relaxed) == 0 && !self.sound.load(Relaxed) { continue; }
+            let now = (audio::devices(), audio::microphones());
+            if seen.as_ref().is_some_and(|s| *s != now) { self.tell(json!({ "t": "devices" })); }
+            if self.sound.load(Relaxed) {
+                let chosen = self.settings().device;
+                let want = now.0.iter().find(|d| Some(&d.id) == chosen.as_ref()).or(now.0.iter().find(|d| d.default)).map(|d| d.id.clone());
+                let (gone, have) = { let s = self.stream.lock().unwrap(); (s.as_ref().is_none_or(|s| s.stats.lost.load(Relaxed)), s.as_ref().map(|s| s.info.id.clone())) };
+                // A take in progress stays where it is; the sound moves once it is done.
+                if gone || (want.is_some() && want != have && !self.recording()) { self.open_audio(); }
+            }
+            seen = Some(now);
+        }
     }
     /// A Luna working in the background has no sound until its window opens.
     pub fn wake(self: &Arc<Self>) { if !self.sound.swap(true, Relaxed) { self.open_audio(); } }
@@ -171,20 +186,23 @@ impl App {
     pub fn tell(&self, v: Value) { let _ = self.tx.send(v.to_string()); }
 
     pub fn open_audio(self: &Arc<Self>) {
+        let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
         let (device, share) = { let i = self.inner(); (i.settings.device.clone(), i.settings.share_audio) };
+        // Music that is playing carries on from the same place on the new device.
+        let playing = (self.shared.playing.load(Relaxed) && !self.recording()).then(|| self.shared.position());
         *self.stream.lock().unwrap() = None; // an exclusive device must be let go before it can be reopened
         let shared = self.shared.clone();
         let opened = audio::open_best(device, share, || Engine::new(shared.clone()));
         let was = std::mem::take(&mut *self.audio_error.lock().unwrap());
         match opened {
-            Ok(s) => { *self.stream.lock().unwrap() = Some(s); { let mut i = self.inner(); self.plan(&mut i); self.shared.send(Msg::Metronome(false)); } self.tell(json!({ "t": "audio", "audio": self.audio() })); }
+            Ok(s) => { *self.stream.lock().unwrap() = Some(s); { let mut i = self.inner(); self.plan(&mut i); self.shared.send(Msg::Metronome(false)); if let Some(p) = playing { self.shared.send(Msg::Play(p)); } } self.tell(json!({ "t": "audio", "audio": self.audio() })); }
             Err(e) => { *self.audio_error.lock().unwrap() = e.clone(); if was != e { self.tell(json!({ "t": "audio", "audio": self.audio() })); } }
         }
     }
     pub fn audio(&self) -> Value {
         let s = self.stream.lock().unwrap();
         let Some(s) = s.as_ref() else { return json!({ "error": *self.audio_error.lock().unwrap() }) };
-        json!({ "device": s.info.device, "exclusive": s.info.mode == audio::Mode::Exclusive, "ms": s.stats.latency_frames.load(Relaxed) as f64 * 1000.0 / s.info.sample_rate as f64, "dropouts": s.stats.dropouts.load(Relaxed), "load": s.stats.peak_load.load(Relaxed) as f64 / 10.0 })
+        json!({ "device": s.info.device, "bluetooth": s.info.bluetooth, "exclusive": s.info.mode == audio::Mode::Exclusive, "ms": s.stats.latency_frames.load(Relaxed) as f64 * 1000.0 / s.info.sample_rate as f64, "dropouts": s.stats.dropouts.load(Relaxed), "load": s.stats.peak_load.load(Relaxed) as f64 / 10.0 })
     }
 
     fn plan(&self, i: &mut Inner) {
@@ -264,7 +282,9 @@ impl App {
                 if self.recording() { return ok("Already recording."); }
                 let ear = Arc::<Mutex<Ear>>::default();
                 let e = ear.clone();
-                let mic = audio::listen(self.settings().mic, false, move |x, rate, at| e.lock().unwrap_or_else(|e| e.into_inner()).hear(x, rate, at))?;
+                let all = audio::microphones();
+                let chosen = self.settings().mic.filter(|m| all.iter().any(|d| d.id == *m)).or_else(|| audio::best_microphone(&all).map(|d| d.id.clone()));
+                let mic = audio::listen(chosen, false, move |x, rate, at| e.lock().unwrap_or_else(|e| e.into_inner()).hear(x, rate, at))?;
                 self.hum(a["track"].as_str(), ear, Some(mic))
             }
             "save_version" => { let v = self.save_version(a["name"].as_str(), who(group))?; Ok(Done { text: format!("Saved this as the version \"{}\".", v.1), id: Some(v.0) }) }
@@ -347,7 +367,8 @@ impl App {
             let (key, bpm, lost) = (theory::parse_key(&i.song.key), i.song.tempo().bpm(r.start), h.mic.as_ref().is_some_and(|m| m.lost.load(Relaxed)));
             // Finding the notes can take a moment, and the rest of Luna should not wait for it.
             drop(i);
-            r.events = h.notes(key, bpm);
+            let wireless = self.stream.lock().unwrap().as_ref().filter(|s| s.info.bluetooth).map(|s| s.stats.latency_frames.load(Relaxed) as f64 / s.info.sample_rate as f64);
+            r.events = h.notes(key, bpm, wireless);
             i = self.inner();
             if lost { self.tell(json!({ "t": "note", "text": "The microphone was disconnected, so only what came before it was kept." })); }
         }

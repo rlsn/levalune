@@ -44,7 +44,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/state", get(|State(app): A| async move { Json(app.state()) }))
         .route("/api/songs", get(|State(app): A| async move { blocking(move || Ok(app.list())).await }))
         .route("/api/devices", get(|| async { blocking(|| Ok(crate::audio::devices().iter().map(|d| json!({ "id": d.id, "name": d.name, "default": d.default })).collect())).await }))
-        .route("/api/microphones", get(|| async { blocking(|| Ok(crate::audio::microphones().iter().map(|d| json!({ "id": d.id, "name": d.name, "default": d.default })).collect())).await }))
+        .route("/api/microphones", get(|| async { blocking(|| Ok({ let all = crate::audio::microphones(); let best = crate::audio::best_microphone(&all).map(|d| d.id.clone()); all.iter().map(|d| json!({ "id": d.id, "name": d.name, "default": d.default, "bluetooth": d.bluetooth, "best": Some(&d.id) == best.as_ref() })).collect() })).await }))
         .route("/api/versions", get(|State(app): A| async move { blocking(move || Ok(app.versions())).await }))
         // What lies between two beats on some tracks, for the window's clipboard.
         .route("/api/grab", post(|State(app): A, Json(b): Json<Value>| async move {

@@ -68,7 +68,8 @@ function receive(m) {
   } else if (m.t === 'key') hit(m.p, m.on);
   else if (m.t === 'armed') { S.armed = m.armed; if (m.armed && track !== m.armed) { track = m.armed; render(); } showLive(); }
   else if (m.t === 'settings') { settings = m.settings; showKeys(); }
-  else if (m.t === 'audio') { S.audio = m.audio; showStatus(); }
+  else if (m.t === 'audio') { const was = S.audio?.device; S.audio = m.audio; showStatus(); if (m.audio.bluetooth && was !== m.audio.device) toast(`Playing through ${plainName(m.audio)}. Wireless sound arrives a little late: fine for listening and humming, but use wired headphones to play a keyboard.`); if (settingsOpen()) settingsMenu($('setup')); }
+  else if (m.t === 'devices') { if (settingsOpen()) settingsMenu($('setup')); }
   else if (m.t === 'sounds') { S.instruments = m.instruments; render(); }
   else if (m.t === 'inputs') { S.inputs = m.inputs; showLive(); }
   else if (m.t === 'note') toast(m.text);
@@ -491,7 +492,10 @@ function showLive() {
 }
 // Playing on the computer keyboard is a fallback, so it stays out of sight, and its letters do nothing, until asked for.
 function showKeys() { $('keys').hidden = !settings.keys; $('piano').classList.toggle('on', settings.keys); $('piano').setAttribute('aria-pressed', settings.keys); if (!settings.keys) [...downNow.keys()].forEach(lift); if (song) showLive(); }
-function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `Sound: ${a.device.replace(/ \(.*/, '')}, ${a.ms.toFixed(0)} ms` : 'Starting sound…'; $('status').title = a.device ? `Playing through ${a.device}, ${a.ms.toFixed(1)} ms from key to speaker. Click to change.` : 'Sound output'; }
+// "Headphones (My AirPods)" is better known by what is inside the brackets.
+const plainName = (a) => a.bluetooth ? a.device.match(/\((.*)\)/)?.[1] || a.device : a.device.replace(/ \(.*/, '');
+const settingsOpen = () => $('menu').matches(':popover-open') && !!$('menu').querySelector('.settings');
+function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `Sound: ${plainName(a)}, ${a.ms.toFixed(0)} ms` : 'Starting sound…'; $('status').title = a.device ? a.bluetooth ? `Playing through ${a.device}. Being wireless, it plays at least ${a.ms.toFixed(0)} ms late. Click to change.` : `Playing through ${a.device}, ${a.ms.toFixed(1)} ms from key to speaker. Click to change.` : 'Sound output'; }
 
 // ---- Menus
 function menu(anchor, ...kids) { const m = $('menu'); m.replaceChildren(...kids.flat()); m.showPopover(); const r = anchor.getBoundingClientRect(), b = m.getBoundingClientRect(); m.style.left = `${clamp(r.left, 8, innerWidth - b.width - 8)}px`; m.style.top = `${r.bottom + b.height + 8 > innerHeight ? Math.max(8, r.top - b.height - 4) : r.bottom + 4}px`; }
@@ -526,10 +530,10 @@ async function exportAs(what, t) { if (what === 'wav') toast('Making the WAV…'
 async function settingsMenu(anchor) {
   const [devs, mics] = await Promise.all(['devices', 'microphones'].map((k) => fetch(`/api/${k}`).then((r) => r.json()).catch(() => []))), a = S.audio || {}, set = (k) => (e) => cmd('settings', { [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value });
   const pick = (label, k, opts, val, num) => el('label', {}, label, el('select', { onchange: (e) => cmd('settings', { [k]: e.target.value === '' ? null : num ? +e.target.value : e.target.value }) }, ...opts.map(([v, n]) => el('option', { value: v, textContent: n, selected: v === val }))));
-  menu(anchor, el('h3', { textContent: 'Recording' }), el('label', {}, 'Click while recording', el('input', { type: 'checkbox', checked: settings.metronome, onchange: set('metronome') })), pick('Count in', 'count_in', [[0, 'None'], [1, '1 bar'], [2, '2 bars']], settings.count_in, true), pick('Snap notes to', 'grid', [[0, 'Off, keep my timing'], [0.5, '8ths'], [0.25, '16ths'], [1 / 3, 'Triplets']], settings.grid, true),
-    el('h3', { textContent: 'Humming' }), mics.length ? pick('Microphone', 'mic', [['', 'Windows default'], ...mics.map((d) => [d.id, d.name])], settings.mic || '') : el('p', { textContent: 'No microphone found.' }), el('label', {}, 'Play the song while I hum (use headphones)', el('input', { type: 'checkbox', checked: settings.hum_song, onchange: set('hum_song') })),
+  menu(anchor, el('h3', { className: 'settings', textContent: 'Recording' }), el('label', {}, 'Click while recording', el('input', { type: 'checkbox', checked: settings.metronome, onchange: set('metronome') })), pick('Count in', 'count_in', [[0, 'None'], [1, '1 bar'], [2, '2 bars']], settings.count_in, true), pick('Snap notes to', 'grid', [[0, 'Off, keep my timing'], [0.5, '8ths'], [0.25, '16ths'], [1 / 3, 'Triplets']], settings.grid, true),
+    el('h3', { textContent: 'Humming' }), mics.length ? pick('Microphone', 'mic', [['', `Automatic (${mics.find((d) => d.best)?.name || 'none'})`], ...mics.map((d) => [d.id, d.name + (d.bluetooth ? ', phone quality' : '')])], settings.mic || '') : el('p', { textContent: 'No microphone found.' }), el('label', {}, 'Play the song while I hum (use headphones)', el('input', { type: 'checkbox', checked: settings.hum_song, onchange: set('hum_song') })),
     el('h3', { textContent: 'Sound output' }), pick('Play through', 'device', [['', 'Windows default'], ...devs.map((d) => [d.id, d.name])], settings.device || ''), el('label', {}, 'Let other apps play sound too', el('input', { type: 'checkbox', checked: settings.share_audio, onchange: set('share_audio') })),
-    el('p', { textContent: a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'Connect an agent' }), el('p', { textContent: 'Run its command once. After that it can work in Luna, even with the window closed.' }), ...ways());
+    el('p', { textContent: a.bluetooth ? `Bluetooth headphones play at least ${a.ms.toFixed(0)} ms late, which no setting can change. For playing live, use wired headphones or speakers.` : a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'Connect an agent' }), el('p', { textContent: 'Run its command once. After that it can work in Luna, even with the window closed.' }), ...ways());
 }
 
 // ---- Agents talk to Luna from outside. The window only tells them what is selected, and tells people how to connect one.

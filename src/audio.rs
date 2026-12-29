@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE};
@@ -22,12 +22,14 @@ use windows::core::{GUID, HSTRING, Result, w};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode { Shared, Exclusive }
 
-#[derive(Clone, Debug)]
-pub struct Device { pub id: String, pub name: String, pub default: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device { pub id: String, pub name: String, pub default: bool,
+    /// Wireless sound arrives noticeably late, and opening such a microphone turns the headphones down to phone quality.
+    pub bluetooth: bool }
 
 #[derive(Clone, Debug)]
 pub struct StreamInfo {
-    pub device: String,
+    pub device: String, pub id: String, pub bluetooth: bool,
     pub mode: Mode,
     pub sample_rate: u32,
     /// Frames asked for at a time.
@@ -68,6 +70,7 @@ fn enumerator() -> Result<IMMDeviceEnumerator> { unsafe { CoCreateInstance(&MMDe
 fn device_name(d: &IMMDevice) -> String {
     unsafe { d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_FriendlyName)).map(|v| v.to_string()).unwrap_or_else(|_| "Sound output".into()) }
 }
+fn bluetooth(d: &IMMDevice) -> bool { unsafe { d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_EnumeratorName)).is_ok_and(|v| v.to_string().to_uppercase().starts_with("BTH")) } }
 fn device_id(d: &IMMDevice) -> String {
     unsafe { d.GetId().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as _)); s }).unwrap_or_default() }
 }
@@ -82,7 +85,7 @@ fn list(flow: EDataFlow) -> Vec<Device> {
             let e = enumerator()?;
             let default = e.GetDefaultAudioEndpoint(flow, eConsole).map(|d| device_id(&d)).unwrap_or_default();
             let all = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
-            (0..all.GetCount()?).map(|i| { let d = all.Item(i)?; let id = device_id(&d); Ok(Device { default: id == default, name: device_name(&d), id }) }).collect()
+            (0..all.GetCount()?).map(|i| { let d = all.Item(i)?; let id = device_id(&d); Ok(Device { default: id == default, name: device_name(&d), bluetooth: bluetooth(&d), id }) }).collect()
         }
     }).join().ok().and_then(|r| r.ok()).unwrap_or_default()
 }
@@ -92,7 +95,7 @@ enum Sample { F32, I32, I24, I16 }
 
 struct Open {
     client: IAudioClient, render: IAudioRenderClient, clock: IAudioClock, clock_hz: u64, event: HANDLE,
-    rate: u32, channels: usize, sample: Sample, buffer: u32, period: u32, mode: Mode, name: String,
+    rate: u32, channels: usize, sample: Sample, buffer: u32, period: u32, mode: Mode, name: String, id: String, bluetooth: bool,
 }
 impl Drop for Open { fn drop(&mut self) { unsafe { let _ = self.client.Stop(); let _ = CloseHandle(self.event); } } }
 
@@ -112,7 +115,8 @@ fn pcm(rate: u32, container: u16, valid: u16, float: bool) -> WAVEFORMATEXTENSIB
 fn find_device(id: Option<&str>) -> Result<IMMDevice> {
     unsafe {
         let e = enumerator()?;
-        if let Some(d) = id.and_then(|id| e.GetDevice(&HSTRING::from(id)).ok()) { return Ok(d); }
+        // A device that was chosen once may be unplugged now; use the default until it comes back.
+        if let Some(d) = id.and_then(|id| e.GetDevice(&HSTRING::from(id)).ok()).filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)) { return Ok(d); }
         e.GetDefaultAudioEndpoint(eRender, eConsole)
     }
 }
@@ -175,7 +179,7 @@ fn finish(client: IAudioClient, device: &IMMDevice, rate: u32, channels: usize, 
         let event = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(event)?;
         let clock: IAudioClock = client.GetService()?;
-        Ok(Open { render: client.GetService()?, clock_hz: clock.GetFrequency()?, clock, buffer: client.GetBufferSize()?, client, event, rate, channels, sample, period, mode, name: device_name(device) })
+        Ok(Open { render: client.GetService()?, clock_hz: clock.GetFrequency()?, clock, buffer: client.GetBufferSize()?, client, event, rate, channels, sample, period, mode, name: device_name(device), id: device_id(device), bluetooth: bluetooth(device) })
     }
 }
 
@@ -253,7 +257,7 @@ pub fn open(device: Option<String>, mode: Mode, exclusive_ms: f64, mut render: i
         match opened {
             Err(e) => { let _ = tx.send(Err(e.to_string())); }
             Ok(o) => {
-                let _ = tx.send(Ok(StreamInfo { device: o.name.clone(), mode, sample_rate: o.rate, period: o.period }));
+                let _ = tx.send(Ok(StreamInfo { device: o.name.clone(), id: o.id.clone(), bluetooth: o.bluetooth, mode, sample_rate: o.rate, period: o.period }));
                 if let Err(e) = run(&o, &mut render, &s, &q) { eprintln!("Sound output stopped: {e}"); s.lost.store(true, Relaxed); }
             }
         }
@@ -283,6 +287,11 @@ pub fn open_best<R: Render>(device: Option<String>, share: bool, make: impl Fn()
     Err(last)
 }
 
+/// The microphone to use when none was chosen: the Windows default, unless that is a wireless one and there is another.
+pub fn best_microphone(all: &[Device]) -> Option<&Device> {
+    let default = all.iter().find(|d| d.default).or(all.first())?;
+    if default.bluetooth { all.iter().find(|d| !d.bluetooth).or(Some(default)) } else { Some(default) }
+}
 /// An open microphone. Dropping it closes the microphone.
 pub struct Mic { pub name: String, pub lost: Arc<AtomicBool>, stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> }
 impl Drop for Mic { fn drop(&mut self) { self.stop.store(true, Relaxed); if let Some(t) = self.thread.take() { let _ = t.join(); } } }
@@ -365,5 +374,5 @@ pub fn open_silent(mut render: impl Render) -> Stream {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     });
-    Stream { info: StreamInfo { device: "Silent".into(), mode: Mode::Shared, sample_rate: 48000, period: 240 }, stats, stop, thread: Some(thread) }
+    Stream { info: StreamInfo { device: "Silent".into(), id: String::new(), bluetooth: false, mode: Mode::Shared, sample_rate: 48000, period: 240 }, stats, stop, thread: Some(thread) }
 }

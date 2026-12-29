@@ -254,13 +254,16 @@ pub fn beat(marks: &[(Instant, f64)], at: Instant) -> Option<f64> {
 
 /// How late a whole tune is, in beats. Microphones take a moment, and people start a little after the click they hear.
 /// It looks for the one shift that puts most notes on the beat, then on half beats, then on quarters of a beat.
-pub fn lag(starts: &[f64], secs_per_beat: f64) -> f64 {
+/// Bluetooth headphones play the click late, and the singer follows them. `wireless` is the delay in seconds they own up to,
+/// which has been allowed for already; the whole of it is nearer 0.2.
+pub fn lag(starts: &[f64], secs_per_beat: f64, wireless: Option<f64>) -> f64 {
+    let (usual, most, trust) = match wireless { Some(known) => { let rest = (0.2 - known).max(0.0); (0.05 + rest, 0.22 + rest, 0.45) } None => (0.05, 0.15, 0.25) };
     if starts.is_empty() || !(secs_per_beat > 0.0) { return 0.0; }
     let miss = |late: f64| {
         let off = |x: f64, step: f64| { let r = x.rem_euclid(step); r.min(step - r) };
         let fit: f64 = starts.iter().map(|s| { let x = s - late; off(x, 1.0).min(off(x, 0.5) + 0.06).min(off(x, 0.25) + 0.14).min(0.2) }).sum::<f64>() / starts.len() as f64;
         // With little to go on, assume the usual delay.
-        fit + (late * secs_per_beat - 0.05).abs() * 0.25
+        fit + (late * secs_per_beat - usual).abs() * trust
     };
-    (0..=30).map(|i| i as f64 * 0.005 / secs_per_beat).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(0.0)
+    (0..=(most / 0.005) as i32).map(|i| i as f64 * 0.005 / secs_per_beat).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(0.0)
 }
