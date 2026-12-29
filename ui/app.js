@@ -48,7 +48,7 @@ function connect() {
 }
 function receive(m) {
   if (m.t === 'song') {
-    if (m.instruments) { S = m; settings = m.settings; live.pos = m.pos; showStatus(); told = ''; S.fresh = true; agents(); }
+    if (m.instruments) { S = m; settings = m.settings; live.pos = m.pos; showStatus(); told = ''; showKeys(); }
     const before = new Set(song?.clips.map((c) => c.id));
     song = m.song; S.undo = m.undo; S.redo = m.redo; S.armed = m.armed;
     if (m.opened) { track = clip = null; picked.clear(); }
@@ -66,11 +66,10 @@ function receive(m) {
     if (m.recording) ghost();
   } else if (m.t === 'key') hit(m.p, m.on);
   else if (m.t === 'armed') { S.armed = m.armed; if (m.armed && track !== m.armed) { track = m.armed; render(); } showLive(); }
-  else if (m.t === 'settings') { settings = m.settings; }
+  else if (m.t === 'settings') { settings = m.settings; showKeys(); }
   else if (m.t === 'audio') { S.audio = m.audio; showStatus(); }
   else if (m.t === 'inputs') { S.inputs = m.inputs; showLive(); }
   else if (m.t === 'note') toast(m.text);
-  else if (m.t === 'agents') { S.agents = m.agents; agents(); }
 }
 const land = new Set();
 
@@ -80,12 +79,12 @@ function render() {
   if (dragging) { stale = true; return; }
   stale = false;
   const set = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v; };
-  set('title', song.title); set('bpm', song.bpm); set('key', song.key);
+  set('title', song.title); set('bpm', song.bpm);
   const sig = song.timeSig.join('/'); if (![...$('sig').options].some((o) => o.value === sig)) $('sig').add(new Option(sig)); set('sig', sig);
   $('undo').disabled = !S.undo; $('redo').disabled = !S.redo;
   $('undo').title = S.undo ? `Undo ${S.undo} (Ctrl+Z)` : 'Nothing to undo'; $('loop').classList.toggle('on', song.loop.on);
   $('empty').hidden = song.tracks.length > 0;
-  timeline(); clipTools(); drawer(); showLive(); transport(); ideas(); tellSelection();
+  timeline(); clipTools(); drawer(); showLive(); transport(); tellSelection();
 }
 const beats = () => Math.max(song.clips.reduce((m, c) => Math.max(m, c.start + c.length), 0) + bar() * 8, song.loop.end + bar() * 4, ($('scroll').clientWidth - HEAD) / ppb);
 function gridlines(node, unit) {
@@ -356,19 +355,22 @@ addEventListener('keydown', (e) => {
   if (mod) { const f = { z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: () => clip && cmd('duplicate_clip', { clip }), e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } } }[k]; if (f) { e.preventDefault(); if (!e.repeat || k === 'z' || k === 'y') f(); } return; }
   if (e.repeat) { if (k === ' ' || KEYS.includes(k)) e.preventDefault(); return; }
   if (k === ' ') { e.preventDefault(); toggle(); } else if (k === 'r') record(); else if (k === 'q') cmd('set_loop', { on: !song.loop.on });
-  else if (k === 'z' || k === 'x') { octave = clamp(octave + (k === 'x' ? 1 : -1), 1, 7); buildKeys(); showLive(); }
+  else if (settings.keys && (k === 'z' || k === 'x')) { octave = clamp(octave + (k === 'x' ? 1 : -1), 1, 7); buildKeys(); showLive(); }
   else if (k === 'delete' || k === 'backspace') { const c = C(clip); if (!c) return; if (tab === 'notes' && picked.size) { const left = c.notes.filter((_, i) => !picked.has(i)); picked.clear(); saveNotes(c, left); } else cmd('delete_clip', { clip }); }
-  else if (KEYS.includes(k)) { e.preventDefault(); const i = KEYS.indexOf(k), d = T(S.armed) && inst(T(S.armed).instrument).drums; if (d) { if (DRUMKEYS[i]) press(e.code, DRUMKEYS[i]); } else press(e.code, 12 * (octave + 1) + i); }
+  else if (settings.keys && KEYS.includes(k)) { e.preventDefault(); const i = KEYS.indexOf(k), d = T(S.armed) && inst(T(S.armed).instrument).drums; if (d) { if (DRUMKEYS[i]) press(e.code, DRUMKEYS[i]); } else press(e.code, 12 * (octave + 1) + i); }
 });
 addEventListener('keyup', (e) => lift(e.code));
 addEventListener('blur', () => [...downNow.keys()].forEach(lift));
 function toggle() { live.playing ? cmd('stop') : cmd('play'); }
 function record() { if (live.recording) return cmd('stop'); if (!S.armed) return toast('Add an instrument first, then record.'); recStart = Math.floor(live.pos / bar() + 1e-6) * bar(); fresh = []; cmd('record'); }
 function showLive() {
-  const t = T(S.armed); if (!t) { $('live').textContent = 'Add an instrument to play it with your keyboard.'; return; }
-  const how = S.inputs?.length ? S.inputs[0] : `keys A to K, Z and X change octave`;
-  $('live').replaceChildren(live.recording ? (live.counting ? 'Get ready to play ' : 'Recording ') : 'Playing ', el('b', { textContent: t.name }), `: ${how}`);
+  const t = T(S.armed); if (!t) { $('live').textContent = 'Add an instrument to play it.'; return; }
+  const how = [S.inputs?.[0], settings.keys && 'keys A to K, Z and X change octave'].filter(Boolean).join(', or ');
+  if (!how && !live.recording) { $('live').replaceChildren('Connect a MIDI keyboard to play ', el('b', { textContent: t.name })); return; }
+  $('live').replaceChildren(live.recording ? (live.counting ? 'Get ready to play ' : 'Recording ') : 'Playing ', el('b', { textContent: t.name }), how ? `: ${how}` : '');
 }
+// Playing on the computer keyboard is a fallback, so it stays out of sight, and its letters do nothing, until asked for.
+function showKeys() { $('keys').hidden = !settings.keys; $('piano').classList.toggle('on', settings.keys); $('piano').setAttribute('aria-pressed', settings.keys); if (!settings.keys) [...downNow.keys()].forEach(lift); if (song) showLive(); }
 function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `${a.device.replace(/ \(.*/, '')}, ${a.ms.toFixed(0)} ms delay` : 'Starting sound…'; }
 
 // ---- Menus
@@ -386,50 +388,27 @@ async function settingsMenu(anchor) {
   const pick = (label, k, opts, val, num) => el('label', {}, label, el('select', { onchange: (e) => cmd('settings', { [k]: e.target.value === '' ? null : num ? +e.target.value : e.target.value }) }, ...opts.map(([v, n]) => el('option', { value: v, textContent: n, selected: v === val }))));
   menu(anchor, el('h3', { textContent: 'Recording' }), el('label', {}, 'Click while recording', el('input', { type: 'checkbox', checked: settings.metronome, onchange: set('metronome') })), pick('Count in', 'count_in', [[0, 'None'], [1, '1 bar'], [2, '2 bars']], settings.count_in, true), pick('Snap notes to', 'grid', [[0, 'Off, keep my timing'], [0.5, '8ths'], [0.25, '16ths'], [1 / 3, 'Triplets']], settings.grid, true),
     el('h3', { textContent: 'Sound output' }), pick('Play through', 'device', [['', 'Windows default'], ...devs.map((d) => [d.id, d.name])], settings.device || ''), el('label', {}, 'Let other apps play sound too', el('input', { type: 'checkbox', checked: settings.share_audio, onchange: set('share_audio') })),
-    el('p', { textContent: a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }));
+    el('p', { textContent: a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'Connect an agent' }), el('p', { textContent: 'Run its command once. After that it can work in Luna, even with the window closed.' }), ...ways());
 }
 
-// ---- Agents: they talk to Luna from outside, so this only shows who is here, what they did and what to ask
-const quote = (p) => /\s/.test(p) ? `"${p}"` : p;
+// ---- Agents talk to Luna from outside. The window only tells them what is selected, and tells people how to connect one.
 async function copy(text, done = 'Copied. Paste it to your agent.') {
   try { await navigator.clipboard.writeText(text); }
   catch { const t = el('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
   toast(done);
 }
-let hadAgent = false;
-function agents() {
-  const { list, feed } = S.agents, here = list.filter((a) => a.linked || a.state !== 'idle');
-  const says = { working: 'Working', waiting: 'Waiting for you', idle: 'Connected' };
-  $('who').replaceChildren(...here.length ? here.map((a) => el('div', { className: `agent ${a.state}` }, el('b', { textContent: a.name }), el('span', { textContent: says[a.state] }))) : [el('b', { textContent: 'No agent connected' }), el('p', { textContent: 'Claude Code, Codex and other agents can see this song and work on it with you.' })]);
-  const rows = []; let last = null;
-  for (const f of feed) {
-    if (!last || last.agent !== f.agent || f.when - last.when > 300) rows.push(el('h3', {}, f.agent, el('time', { textContent: new Date(f.when * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) })));
-    rows.push(el('div', { textContent: f.text })); last = f;
-  }
-  const box = $('feed'), end = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  box.replaceChildren(...rows);
-  // The setup steps are for people who have no agent yet; they fold away once one arrives.
-  if (S.fresh) { S.fresh = false; $('link').open = !here.length && !feed.length; ways(); }
-  else if (here.length && !hadAgent) $('link').open = false;
-  hadAgent = here.length > 0;
-  if (end) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
-}
 function ways() {
-  const exe = quote(S.cli), way = (name, text, note) => el('div', { className: 'way' }, el('b', { textContent: name }), note ? el('p', { textContent: note }) : null, el('code', { textContent: text }), el('button', { textContent: 'Copy', onclick: () => copy(text, name === 'Any other agent' ? undefined : 'Copied. Run it in a terminal, then restart the agent.') }));
-  $('ways').replaceChildren(el('p', { textContent: 'Run one of these once. Your agent can then open Luna by itself.' }), way('Claude Code', `claude mcp add --scope user luna -- ${exe} mcp`), way('Codex', `codex mcp add luna -- ${exe} mcp`), way('Any other agent', `Work on my music in Luna by running the command ${exe}. Start with its "guide" and "help" commands.`, 'Tell it this if it can run commands.'));
-}
-function ideas() {
-  const c = clip && C(clip), mine = c && c.by === 'user' && c.notes.length ? c : song.clips.find((x) => x.by === 'user' && x.notes.length), ai = song.clips.some((x) => x.by === 'ai');
-  const list = !song.tracks.length ? ['Hit me a 4-bar progression on pad with an 808 rock beat in Luna, loop it and record my piano on top', 'Back the piano in this MIDI file with a bass line in Luna, repeat it 3 times and export a WAV: '] : mine && !ai ? [`Accompany my ${T(mine.track).name} in Luna with rich bass and piano`, 'Put a laid-back beat under what I played in Luna'] : ai ? ['Turn this loop in Luna into a full song', 'Make the drums in Luna simpler', 'Balance the mix in Luna'] : ['Give me something to play over in Luna'];
-  $('ideas').replaceChildren(el('h3', { textContent: 'Things to ask your agent' }), ...list.map((t) => el('button', { textContent: t.replace(/: $/, ''), onclick: () => copy(t) })));
+  const exe = /\s/.test(S.cli) ? `"${S.cli}"` : S.cli, run = 'Copied. Run it in a terminal, then restart the agent.';
+  return [['Claude Code', `claude mcp add --scope user luna -- ${exe} mcp`, run], ['Codex', `codex mcp add luna -- ${exe} mcp`, run], ['Any other agent, tell it', `Work on my music in Luna by running the command ${exe}. Start with its "guide" and "help" commands.`]]
+    .map(([name, text, done]) => el('div', { className: 'way' }, el('b', { textContent: name }), el('button', { textContent: 'Copy', onclick: () => copy(text, done) }), el('code', { textContent: text })));
 }
 let told = '';
 function tellSelection() { const now = JSON.stringify([track === 'master' ? null : track, clip]); if (now !== told && ws?.readyState === 1) { told = now; wire({ t: 'select', track: track === 'master' ? null : track, clip }); } }
 
 // ---- Wiring
 $('play').onclick = toggle; $('rec').onclick = record; $('loop').onclick = () => cmd('set_loop', { on: !song.loop.on }); $('undo').onclick = () => cmd('undo'); $('redo').onclick = () => cmd('redo');
-for (const [id, k, f] of [['title', 'title', String], ['bpm', 'bpm', Number], ['key', 'key', String], ['sig', 'time_signature', String]]) { $(id).addEventListener('change', (e) => cmd('set_song', { [k]: f(e.target.value) }).then(() => render())); $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); }); }
-$('songs').onclick = (e) => songList(e.currentTarget); $('setup').onclick = (e) => settingsMenu(e.currentTarget); $('status').onclick = (e) => settingsMenu(e.currentTarget);
+for (const [id, k, f] of [['title', 'title', String], ['bpm', 'bpm', Number], ['sig', 'time_signature', String]]) { $(id).addEventListener('change', (e) => cmd('set_song', { [k]: f(e.target.value) }).then(() => render())); $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); }); }
+$('piano').onclick = () => { $('piano').blur(); cmd('settings', { keys: !settings.keys }); }; $('songs').onclick = (e) => songList(e.currentTarget); $('setup').onclick = (e) => settingsMenu(e.currentTarget); $('status').onclick = (e) => settingsMenu(e.currentTarget);
 $('export').onclick = (e) => menu(e.currentTarget, item('MIDI, all tracks', 'Drag the file into Ableton to get one track per part', () => exportAs('midi')), T(track) ? item(`MIDI, only ${T(track).name}`, '', () => exportAs('midi', track)) : null, item('WAV of the mix', 'What you hear now, 24-bit', () => exportAs('wav')));
 $('import').onclick = () => $('file').click();
 const bring = async (f) => { if (f) { const r = await post('/api/import', await f.arrayBuffer()); if (r) toast(r.text); } };

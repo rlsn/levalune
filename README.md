@@ -13,7 +13,7 @@ target\release\luna.exe
 
 ## Connect an agent
 
-Run one of these once, with the full path to this folder. Luna shows the exact commands under "Connect an agent".
+Run one of these once, with the full path to this folder. Luna shows the exact commands in Settings.
 
 ```
 claude mcp add --scope user luna -- D:\path\to\luna\target\release\luna.exe mcp
@@ -40,7 +40,8 @@ What agents get:
 ## Things to know
 
 - **Delay:** Luna takes sole control of the sound output to keep the delay between key and sound to a few milliseconds, so other apps go quiet while it is open. Settings can share the output instead, which adds about 35 ms. Run `cargo run --release --bin latency` to measure your PC. ASIO is not supported yet.
-- **Keyboard:** `A` to `K` play notes, `Z` and `X` change octave, `Space` plays, `R` records, `Q` toggles the loop. MIDI keyboards connect by themselves.
+- **Playing:** MIDI keyboards connect by themselves. Without one, turn on Computer keys at the bottom of the window: `A` to `K` play notes, `Z` and `X` change octave.
+- **Shortcuts:** `Space` plays, `R` records, `Q` toggles the loop.
 - **Ableton:** Export, MIDI, all tracks. Drag the file in and each part gets its own track. Ableton calls middle C "C3" where Luna says "C4"; the notes are the same.
 - **Your songs** save themselves in `songs/`, and exports go to `songs/exports/`. Git ignores both.
 
@@ -55,7 +56,7 @@ What agents get:
 | `src/audio.rs` | Low-latency Windows sound output |
 | `src/tools.rs`, `src/guide.md` | Everything an agent can do, and advice on doing it well |
 | `src/mcp.rs`, `src/cli.rs`, `src/link.rs` | The two ways in: MCP and the `luna` command |
-| `src/agents.rs` | Who is connected and what they did |
+| `src/agents.rs` | Which agent is which, and what each has not seen yet |
 | `src/app.rs`, `src/server.rs` | Undo, saving, recording, and the local connection to the window |
 | `ui/` | The window |
 

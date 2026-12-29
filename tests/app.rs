@@ -119,7 +119,6 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let got = t("x", "wait_for_user", json!({ "seconds": 10 })).unwrap();
     later.join().unwrap();
     assert!(got.contains("The user is done") && got.contains("C major"), "{got}");
-    assert!(a.agents.lock().unwrap().view()["feed"].as_array().unwrap().iter().any(|f| f["agent"] == "Claude Code" && f["text"] == "Added Keys"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

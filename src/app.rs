@@ -22,9 +22,11 @@ pub struct Settings {
     /// Recorded notes snap to this many beats; 0 keeps them exactly as played.
     pub grid: f64,
     /// Lets other apps make sound at the same time, at the cost of a longer delay.
-    pub share_audio: bool, pub device: Option<String>, pub last: Option<String>,
+    pub share_audio: bool, pub device: Option<String>,
+    /// Whether the computer keyboard plays notes and the on-screen piano shows.
+    pub keys: bool, pub last: Option<String>,
 }
-impl Default for Settings { fn default() -> Self { Settings { metronome: true, count_in: 1, grid: 0.25, share_audio: false, device: None, last: None } } }
+impl Default for Settings { fn default() -> Self { Settings { metronome: true, count_in: 1, grid: 0.25, share_audio: false, device: None, keys: false, last: None } } }
 
 struct Recording { track: String, start: f64, cycle: Option<f64>, events: Vec<Played> }
 
@@ -115,7 +117,7 @@ impl App {
             loop {
                 std::thread::sleep(Duration::from_millis(33));
                 app.pump();
-                if app.agents.lock().unwrap().expire() { app.tell_agents(); }
+                app.agents.lock().unwrap().expire();
                 if saved.elapsed() > Duration::from_secs(1) { saved = Instant::now(); app.save(); }
                 if app.sound.load(Relaxed) && checked.elapsed() > Duration::from_secs(2) {
                     checked = Instant::now();
@@ -129,7 +131,6 @@ impl App {
     pub fn opened(&self) { self.shown.store(true, Relaxed); }
     pub fn closed(&self) -> bool { !self.shown.load(Relaxed) }
     fn inner(&self) -> MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
-    pub fn tell_agents(&self) { let v = self.agents.lock().unwrap().view(); self.tell(json!({ "t": "agents", "agents": v })); }
     pub fn tell(&self, v: Value) { let _ = self.tx.send(v.to_string()); }
 
     pub fn open_audio(self: &Arc<Self>) {
@@ -164,8 +165,7 @@ impl App {
         let i = self.inner();
         let mut v = self.song_message(&i, None, None);
         v["settings"] = json!(i.settings); v["file"] = json!(i.file); v["audio"] = self.audio(); v["inputs"] = json!(*self.inputs.lock().unwrap());
-        v["pos"] = json!(self.shared.position()); v["agents"] = self.agents.lock().unwrap().view();
-        v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "luna.exe" } else { "luna" }).display().to_string()).unwrap_or_default());
+        v["pos"] = json!(self.shared.position()); v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "luna.exe" } else { "luna" }).display().to_string()).unwrap_or_default());
         v["instruments"] = crate::instruments::INSTRUMENTS.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "about": x.about })).collect();
         v["drums"] = crate::instruments::DRUMS.iter().map(|d| json!({ "name": d.0, "p": d.1 })).collect();
         v

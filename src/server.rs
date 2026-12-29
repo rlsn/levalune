@@ -55,8 +55,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/hello", post(|State(app): A, Json(b): Json<Value>| async move {
             if let Some(k) = b["key"].as_str() {
                 let now = app.news_count();
-                let news = app.agents.lock().unwrap().alive(k, b["agent"].as_str().unwrap_or(""), b["gone"] != true, now);
-                if news { app.tell_agents(); }
+                app.agents.lock().unwrap().alive(k, b["agent"].as_str().unwrap_or(""), b["gone"] != true, now);
             }
             Json(json!({ "window": app.clients.load(Relaxed) > 0 }))
         }))

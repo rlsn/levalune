@@ -20,7 +20,6 @@
     <button id="loop" class="toggle" title="Repeat the marked bars (Q)">Loop</button>
     <output id="where" title="Bar and beat">1.1</output>
     <label class="field">Tempo<input id="bpm" type="number" min="30" max="260" step="1"></label>
-    <label class="field">Key<input id="key" placeholder="any" spellcheck="false" size="8"></label>
     <label class="field">Beats<select id="sig"><option>4/4</option><option>3/4</option><option>2/4</option><option>5/4</option><option>6/8</option><option>7/8</option><option>12/8</option></select></label>
   </div>
   <div class="group end">
@@ -28,7 +27,7 @@
     <button id="redo" class="plain" title="Redo (Ctrl+Y)" aria-label="Redo">↷</button>
     <button id="import" class="plain" title="Add the tracks of a MIDI file">Import</button>
     <button id="export" class="plain" title="Save MIDI for Ableton, or a WAV">Export</button>
-    <button id="setup" class="plain" title="Sound output and recording">Settings</button>
+    <button id="setup" class="plain" title="Recording, sound output and connecting an agent">Settings</button>
   </div>
 </header>
 <main>
@@ -36,7 +35,7 @@
     <div id="scroll"><div id="grid"></div></div>
     <div id="empty" hidden>
       <h1>Play something, or ask your agent for what you hear in your head.</h1>
-      <p>Your agent writes the other parts around you, right here on the timeline. Pick an instrument to start playing with your keyboard.</p>
+      <p>Your agent writes the other parts around you, right here on the timeline. Pick an instrument to start playing.</p>
       <div id="starters"></div>
     </div>
     <div id="tools" hidden></div>
@@ -45,16 +44,11 @@
     <nav><button data-tab="notes">Notes</button><button data-tab="sound">Sound</button><span id="what"></span><div id="opts"></div><button id="shut" class="plain">Close</button></nav>
     <div id="pane"></div>
   </section>
-  <aside id="agents" aria-label="Agents">
-    <section id="who" aria-live="polite"></section>
-    <div id="feed"></div>
-    <section id="ideas"></section>
-    <details id="link"><summary>Connect an agent</summary><div id="ways"></div></details>
-  </aside>
 </main>
 <footer>
   <div id="live"></div>
-  <div id="keys" aria-hidden="true"></div>
+  <div id="keys" aria-hidden="true" hidden></div>
+  <button id="piano" class="plain" title="Play with the computer keyboard or mouse" aria-pressed="false">Computer keys</button>
   <button id="status" class="plain" title="Sound output"></button>
 </footer>
 <div id="menu" popover></div>

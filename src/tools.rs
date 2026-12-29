@@ -50,30 +50,6 @@ pub fn all() -> Vec<Tool> {
     ]
 }
 
-/// What the user sees in the window when an agent has done something.
-fn doing(name: &str, a: &Value) -> Option<String> {
-    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
-    Some(match name {
-        "check_song" => "Checked for wrong notes".into(),
-        "measure_mix" => "Measured the mix".into(),
-        "set_song" => "Set the tempo and key".into(),
-        "add_track" => format!("Added {}", if a["name"].is_string() { s("name") } else { s("instrument") }),
-        "write_clip" => format!("Wrote {}", if a["name"].is_string() { s("name") } else { "a part".into() }),
-        "update_clip" | "duplicate_clip" => "Arranged clips".into(),
-        "update_track" | "set_master" => "Mixed".into(),
-        "delete_clip" => "Removed a clip".into(),
-        "delete_track" => "Removed a track".into(),
-        "set_sections" => "Marked sections".into(),
-        "set_loop" => "Set the loop".into(),
-        "import_midi" => "Imported a MIDI file".into(),
-        "export" => format!("Exported {}", if a["what"] == "wav" { "a WAV" } else { "MIDI" }),
-        "undo" => "Took back its last changes".into(),
-        "songs" => match a["action"].as_str() { Some("new") => "Started a new song".into(), Some("open") => "Opened a song".into(), _ => return None },
-        "transport" => match a["action"].as_str() { Some("record") => "Started recording you".into(), Some("play") => "Pressed play".into(), _ => return None },
-        _ => return None,
-    })
-}
-
 /// Makes sure somebody can see and hear Luna.
 fn show(app: &Arc<App>) -> Res<()> {
     if app.clients.load(Relaxed) > 0 { if let Some(w) = app.window.get() { w(); } return Ok(()); }
@@ -106,8 +82,7 @@ fn mix(song: &Song, a: &Value) -> Res<String> {
 /// Runs one tool for the agent `key`, called `agent`.
 pub fn run(app: &Arc<App>, key: &str, agent: &str, name: &str, a: &Value) -> Res<String> {
     let before = app.news_count();
-    let (group, known) = { let mut l = app.agents.lock().unwrap(); (l.begin(key, agent, name == "wait_for_user", before), l.known(key)) };
-    app.tell_agents();
+    let (group, known) = { let mut l = app.agents.lock().unwrap(); (l.begin(key, agent, before), l.known(key)) };
     let mut heard = false;
     let r = act(app, key, &group, known, name, a, &mut heard);
     let now = if name == "get_song" { before } else { app.news_count() };
@@ -115,10 +90,8 @@ pub fn run(app: &Arc<App>, key: &str, agent: &str, name: &str, a: &Value) -> Res
     {
         let mut l = app.agents.lock().unwrap();
         l.learn(key, now);
-        if r.is_ok() && let Some(d) = doing(name, a) { l.note(key, d); }
         l.end(key, heard);
     }
-    app.tell_agents();
     let add = |t: String| match &missed { Some(m) => format!("{t}\n\nSince you last read the song: {m} Read it again before building on it."), None => t };
     r.map(add).map_err(add)
 }
