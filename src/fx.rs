@@ -9,12 +9,16 @@ type Frame = [f32; 2];
 struct Biquad { b: [f32; 3], a: [f32; 2], z: [[f32; 2]; 2], flat: bool }
 impl Biquad {
     fn set(&mut self, kind: u8, rate: f32, f: f32, gain: f32) {
-        self.flat = gain.abs() < 0.05;
+        // Bells and shelves do nothing at 0 dB; cuts do nothing at the edge of hearing.
+        self.flat = match kind { 3 => f <= 20.5, 4 => f >= 19990.0, _ => gain.abs() < 0.05 };
         let (w, a) = (2.0 * PI * f.min(rate * 0.45) / rate, 10f32.powf(gain / 40.0));
         let (c, s) = (w.cos(), w.sin());
         let (b, d) = if kind == 1 {
             let al = s / (2.0 * 0.9);
             ([1.0 + al * a, -2.0 * c, 1.0 - al * a], [1.0 + al / a, -2.0 * c, 1.0 - al / a])
+        } else if kind >= 3 {
+            let (al, k) = (s / 2f32.sqrt(), if kind == 3 { 1.0 } else { -1.0 }); // 12 dB per octave
+            ([(1.0 + k * c) / 2.0, -k * (1.0 + k * c), (1.0 + k * c) / 2.0], [1.0 + al, -2.0 * c, 1.0 - al])
         } else {
             let (al, k) = (s / 2f32.sqrt() * 2.0 * a.sqrt(), if kind == 0 { 1.0 } else { -1.0 });
             let (p, m) = (a + 1.0, a - 1.0);
@@ -34,15 +38,16 @@ impl Biquad {
 }
 
 #[derive(Default)]
-pub struct EqFx { bands: [Biquad; 3], now: Option<Eq>, shown: [f32; 4] }
+pub struct EqFx { bands: [Biquad; 5], now: Option<Eq>, shown: [f32; 6] }
 impl EqFx {
     pub fn run(&mut self, eq: &Eq, rate: f32, buf: &mut [Frame]) {
-        let goal = if eq.on { [eq.low as f32, eq.mid as f32, eq.high as f32, eq.mid_freq as f32] } else { [0.0, 0.0, 0.0, eq.mid_freq as f32] };
+        let goal = if eq.on { [eq.low as f32, eq.mid as f32, eq.high as f32, eq.mid_freq as f32, eq.low_cut as f32, eq.high_cut as f32] } else { [0.0, 0.0, 0.0, eq.mid_freq as f32, 20.0, 20000.0] };
         // Glide to new settings so turning a knob never clicks.
         if self.now.is_none() || self.shown.iter().zip(goal).any(|(a, b)| (a - b).abs() > 1e-3) {
             if self.now.is_none() { self.shown = goal; self.now = Some(eq.clone()); }
             for (a, b) in self.shown.iter_mut().zip(goal) { *a += (b - *a) * 0.12; if (b - *a).abs() < 1e-2 { *a = b; } }
             self.bands[0].set(0, rate, 120.0, self.shown[0]); self.bands[1].set(1, rate, self.shown[3], self.shown[1]); self.bands[2].set(2, rate, 7000.0, self.shown[2]);
+            self.bands[3].set(3, rate, self.shown[4], 0.0); self.bands[4].set(4, rate, self.shown[5], 0.0);
         }
         for b in &mut self.bands { b.run(buf); }
     }

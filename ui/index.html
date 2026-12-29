@@ -28,15 +28,15 @@
     <button id="redo" class="plain" title="Redo (Ctrl+Y)" aria-label="Redo">↷</button>
     <button id="import" class="plain" title="Add the tracks of a MIDI file">Import</button>
     <button id="export" class="plain" title="Save MIDI for Ableton, or a WAV">Export</button>
-    <button id="setup" class="plain" title="Sound output, recording and AI settings">Settings</button>
+    <button id="setup" class="plain" title="Sound output and recording">Settings</button>
   </div>
 </header>
 <main>
   <section id="stage" aria-label="Timeline">
     <div id="scroll"><div id="grid"></div></div>
     <div id="empty" hidden>
-      <h1>Play something, or say what you hear in your head.</h1>
-      <p>Luna writes the other parts around you. Pick an instrument to start playing with your keyboard.</p>
+      <h1>Play something, or ask your agent for what you hear in your head.</h1>
+      <p>Your agent writes the other parts around you, right here on the timeline. Pick an instrument to start playing with your keyboard.</p>
       <div id="starters"></div>
     </div>
     <div id="tools" hidden></div>
@@ -45,13 +45,11 @@
     <nav><button data-tab="notes">Notes</button><button data-tab="sound">Sound</button><span id="what"></span><div id="opts"></div><button id="shut" class="plain">Close</button></nav>
     <div id="pane"></div>
   </section>
-  <aside id="chat" aria-label="Your bandmate">
-    <div id="log" aria-live="polite"></div>
-    <div id="ideas"></div>
-    <form id="ask">
-      <textarea id="say" rows="3" placeholder="Describe a sound, a mood or a part to add" aria-label="Tell Luna what to play"></textarea>
-      <div class="row"><button type="button" id="fresh" class="plain" title="Forget this conversation. The song stays.">New chat</button><button id="send" class="go">Send</button></div>
-    </form>
+  <aside id="agents" aria-label="Agents">
+    <section id="who" aria-live="polite"></section>
+    <div id="feed"></div>
+    <section id="ideas"></section>
+    <details id="link"><summary>Connect an agent</summary><div id="ways"></div></details>
   </aside>
 </main>
 <footer>

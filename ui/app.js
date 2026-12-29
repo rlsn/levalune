@@ -48,10 +48,10 @@ function connect() {
 }
 function receive(m) {
   if (m.t === 'song') {
-    if (m.instruments) { S = m; settings = m.settings; live.pos = m.pos; showStatus(); aiReady(); }
+    if (m.instruments) { S = m; settings = m.settings; live.pos = m.pos; showStatus(); told = ''; S.fresh = true; agents(); }
     const before = new Set(song?.clips.map((c) => c.id));
     song = m.song; S.undo = m.undo; S.redo = m.redo; S.armed = m.armed;
-    if (m.opened) { track = clip = null; picked.clear(); $('log').replaceChildren(); aiReady(); }
+    if (m.opened) { track = clip = null; picked.clear(); }
     if (track && track !== 'master' && !T(track)) track = null;
     if (clip && !C(clip)) { clip = null; picked.clear(); }
     if (m.by === 'user' && m.id && C(m.id) && !before.has(m.id)) { clip = m.id; if (track !== C(m.id).track) { track = C(m.id).track; cmd('arm', { track }); } }
@@ -70,7 +70,7 @@ function receive(m) {
   else if (m.t === 'audio') { S.audio = m.audio; showStatus(); }
   else if (m.t === 'inputs') { S.inputs = m.inputs; showLive(); }
   else if (m.t === 'note') toast(m.text);
-  else if (m.t === 'ai') heard(m);
+  else if (m.t === 'agents') { S.agents = m.agents; agents(); }
 }
 const land = new Set();
 
@@ -85,7 +85,7 @@ function render() {
   $('undo').disabled = !S.undo; $('redo').disabled = !S.redo;
   $('undo').title = S.undo ? `Undo ${S.undo} (Ctrl+Z)` : 'Nothing to undo'; $('loop').classList.toggle('on', song.loop.on);
   $('empty').hidden = song.tracks.length > 0;
-  timeline(); clipTools(); drawer(); showLive(); transport(); ideas();
+  timeline(); clipTools(); drawer(); showLive(); transport(); ideas(); tellSelection();
 }
 const beats = () => Math.max(song.clips.reduce((m, c) => Math.max(m, c.start + c.length), 0) + bar() * 8, song.loop.end + bar() * 4, ($('scroll').clientWidth - HEAD) / ppb);
 function gridlines(node, unit) {
@@ -121,7 +121,7 @@ function header(t) {
   return el('div', { className: 'head', onpointerdown: () => choose(t.id) },
     el('input', { className: 'name', value: t.name, title: `${inst(t.instrument).label}. Click to rename.`, 'aria-label': 'Track name', spellcheck: false, onchange: (e) => cmd('update_track', { track: t.id, name: e.target.value }), onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }),
     el('div', { className: 'small' },
-      t.locked ? el('button', { textContent: '🔒', title: 'Locked: the AI leaves this track alone. Click to unlock.', onclick: () => cmd('update_track', { track: t.id, locked: false }) }) : null,
+      t.locked ? el('button', { textContent: '🔒', title: 'Locked: agents leave this track alone. Click to unlock.', onclick: () => cmd('update_track', { track: t.id, locked: false }) }) : null,
       el('button', { className: `m${t.mute ? ' on' : ''}`, textContent: 'M', title: 'Mute', 'aria-pressed': t.mute, onclick: () => cmd('update_track', { track: t.id, mute: !t.mute }) }),
       el('button', { className: `s${t.solo ? ' on' : ''}`, textContent: 'S', title: 'Solo: hear only this', 'aria-pressed': t.solo, onclick: () => cmd('update_track', { track: t.id, solo: !t.solo }) })),
     el('div', { className: 'vol' }, el('input', { type: 'range', min: -40, max: 6, step: 0.5, value: Math.max(-40, t.volume), title: `Volume ${t.volume} dB`, 'aria-label': 'Volume', onpointerdown: hold, oninput: (e) => { e.target.title = `Volume ${e.target.value} dB`; slide('update_track', { track: t.id, volume: +e.target.value <= -40 ? -60 : +e.target.value }, group); } }),
@@ -244,7 +244,7 @@ function clipTools() {
   const b = (text, title, f) => el('button', { textContent: text, title, onclick: f });
   const kids = [b('Edit notes', 'Open the note editor (double-click)', () => { tab = 'notes'; render(); }), b('Duplicate', 'Ctrl+D', () => cmd('duplicate_clip', { clip })), b('Split', 'Cut at the playhead (Ctrl+E)', split), b('Tidy timing', 'Snap every note to the nearest 16th', () => cmd('update_clip', { clip, quantize: 0.25 }))];
   if (c.takes?.length) kids.push(b('‹', 'Previous take', () => cmd('update_clip', { clip, take: (c.take + c.takes.length - 1) % c.takes.length })), el('span', { textContent: `Take ${c.take + 1} of ${c.takes.length}` }), b('›', 'Next take', () => cmd('update_clip', { clip, take: (c.take + 1) % c.takes.length })));
-  if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Ask Luna to write parts for this clip', () => { $('say').value = `Accompany "${c.name}" on ${T(c.track).name} with `; $('say').focus(); }));
+  if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Copy a request for your agent about this clip', () => copy(`In Luna, write parts that accompany the clip "${c.name}" (${c.id}) on ${T(c.track).name}: `)));
   kids.push(b('Delete', 'Delete', () => cmd('delete_clip', { clip })));
   if (!tab) n.replaceChildren(...kids);
   return kids.slice(1);
@@ -318,20 +318,23 @@ function desk(t) {
   $('opts').replaceChildren();
   const knob = (label, min, max, stepBy, value, show, set, key) => { const o = el('output', { textContent: show(value) }); return el('label', { className: 'knob' }, label, el('input', { type: 'range', min, max, step: stepBy, value, onpointerdown: hold, oninput: (e) => { o.textContent = show(+e.target.value); set(+e.target.value); }, ondblclick: (e) => { e.target.value = key; e.target.dispatchEvent(new Event('input')); }, title: 'Double-click to reset' }), o); };
   const dB = (x) => `${x > 0 ? '+' : ''}${(+x).toFixed(1)} dB`, pct = (x) => `${Math.round(x * 100)}%`, ms = (x) => `${Math.round(x * 1000)} ms`;
+  const hz = (x) => x >= 1000 ? `${(x / 1000).toFixed(1)} kHz` : `${Math.round(x)} Hz`;
   const eq = { ...target.eq }, comp = { ...target.comp }, curve = el('canvas', { width: 256, height: 84 });
   const draw = () => {
     const x = curve.getContext('2d'), W = 256, H = 84; x.clearRect(0, 0, W, H); x.strokeStyle = '#d5d8e4'; x.beginPath(); for (const f of [100, 1000, 10000]) { const p = Math.log(f / 20) / Math.log(1000) * W; x.moveTo(p, 0); x.lineTo(p, H); } x.moveTo(0, H / 2); x.lineTo(W, H / 2); x.stroke();
     x.strokeStyle = eq.on ? '#262a4d' : '#a9aec4'; x.lineWidth = 2; x.beginPath();
-    for (let i = 0; i <= W; i += 2) { const f = 20 * 1000 ** (i / W), g = eq.low / (1 + (f / 170) ** 2.4) + eq.high / (1 + (5200 / f) ** 2.4) + eq.mid * Math.exp(-((Math.log2(f / eq.midFreq)) ** 2) / 1.1); x.lineTo(i, H / 2 - g / 20 * H / 2); } x.stroke(); x.lineWidth = 1;
+    for (let i = 0; i <= W; i += 2) { const f = 20 * 1000 ** (i / W), g = eq.low / (1 + (f / 170) ** 2.4) + eq.high / (1 + (5200 / f) ** 2.4) + eq.mid * Math.exp(-((Math.log2(f / eq.midFreq)) ** 2) / 1.1) - (eq.lowCut > 20 ? 10 * Math.log10(1 + (eq.lowCut / f) ** 4) : 0) - (eq.highCut < 20000 ? 10 * Math.log10(1 + (f / eq.highCut) ** 4) : 0); x.lineTo(i, Math.min(H + 4, H / 2 - g / 20 * H / 2)); } x.stroke(); x.lineWidth = 1;
   };
   const sEq = (k) => (v) => { eq[k] = v; draw(); send({ eq: { [k]: v } }, `eq-${k}`); }, sC = (k) => (v) => send({ comp: { [k]: v } }, `comp-${k}`);
   const sw = (on, f) => el('button', { className: on ? 'on' : '', textContent: on ? 'On' : 'Off', onclick: f });
   const parts = [];
   if (t) parts.push(el('section', {}, el('h2', { textContent: 'Track' }),
-    el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: `${inst(t.instrument).label} ▾`, title: 'Change instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('update_track', { track: t.id, instrument: id })) }), el('button', { className: t.locked ? 'on' : '', textContent: t.locked ? 'Locked' : 'Lock', title: 'Keep the AI from changing this track', onclick: () => cmd('update_track', { track: t.id, locked: !t.locked }) }), el('button', { textContent: 'Delete track', onclick: () => cmd('delete_track', { track: t.id }) })),
+    el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: `${inst(t.instrument).label} ▾`, title: 'Change instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('update_track', { track: t.id, instrument: id })) }), el('button', { className: t.locked ? 'on' : '', textContent: t.locked ? 'Locked' : 'Lock', title: 'Keep agents from changing this track', onclick: () => cmd('update_track', { track: t.id, locked: !t.locked }) }), el('button', { textContent: 'Delete track', onclick: () => cmd('delete_track', { track: t.id }) })),
     knob('Volume', -60, 6, 0.5, t.volume, dB, (v) => send({ volume: v }, 'v'), -6), knob('Left / right', -1, 1, 0.02, t.pan, (x) => Math.abs(x) < 0.01 ? 'Centre' : `${Math.round(Math.abs(x) * 100)}% ${x < 0 ? 'L' : 'R'}`, (v) => send({ pan: v }, 'p'), 0), knob('Reverb', 0, 1, 0.01, t.reverb, pct, (v) => send({ reverb: v }, 'r'), 0.12), knob('Echo', 0, 1, 0.01, t.delay, pct, (v) => send({ delay: v }, 'd'), 0)));
   else parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
-  parts.push(el('section', {}, el('h2', {}, 'EQ', sw(eq.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), eq: { on: !eq.on } }))), curve, knob('Low', -18, 18, 0.5, eq.low, dB, sEq('low'), 0), knob('Middle', -18, 18, 0.5, eq.mid, dB, sEq('mid'), 0), knob('Middle at', 100, 8000, 50, eq.midFreq, (x) => x >= 1000 ? `${(x / 1000).toFixed(1)} kHz` : `${x} Hz`, sEq('midFreq'), 1000), knob('High', -18, 18, 0.5, eq.high, dB, sEq('high'), 0)));
+  parts.push(el('section', {}, el('h2', {}, 'EQ', sw(eq.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), eq: { on: !eq.on } }))), curve, knob('Low', -18, 18, 0.5, eq.low, dB, sEq('low'), 0), knob('Middle', -18, 18, 0.5, eq.mid, dB, sEq('mid'), 0), knob('Middle at', 100, 8000, 50, eq.midFreq, hz, sEq('midFreq'), 1000), knob('High', -18, 18, 0.5, eq.high, dB, sEq('high'), 0),
+    // Cuts move in octaves, the way ears hear them.
+    knob('Low cut', Math.log2(20), Math.log2(2000), 0.05, Math.log2(eq.lowCut), (x) => x < 4.35 ? 'Off' : hz(2 ** x), (x) => sEq('lowCut')(x < 4.35 ? 20 : Math.round(2 ** x)), Math.log2(20)), knob('High cut', Math.log2(200), Math.log2(20000), 0.05, Math.log2(eq.highCut), (x) => x > 14.25 ? 'Off' : hz(2 ** x), (x) => sEq('highCut')(x > 14.25 ? 20000 : Math.round(2 ** x)), Math.log2(20000))));
   parts.push(el('section', {}, el('h2', {}, 'Compression', sw(comp.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), comp: { on: !comp.on } }))), el('div', { className: 'gr', title: 'How much it is turning down right now' }, el('i', { id: 'gr' })), knob('Starts at', -60, 0, 0.5, comp.threshold, dB, sC('threshold'), -20), knob('Amount', 1, 20, 0.1, comp.ratio, (x) => `${(+x).toFixed(1)}:1`, sC('ratio'), 3), knob('Attack', 0.001, 0.2, 0.001, comp.attack, ms, sC('attack'), 0.01), knob('Release', 0.02, 1, 0.01, comp.release, ms, sC('release'), 0.15), knob('Make up', 0, 18, 0.5, comp.makeup, dB, sC('makeup'), 0)));
   $('pane').replaceChildren(el('div', { className: 'desk' }, ...parts)); draw();
 }
@@ -383,38 +386,45 @@ async function settingsMenu(anchor) {
   const pick = (label, k, opts, val, num) => el('label', {}, label, el('select', { onchange: (e) => cmd('settings', { [k]: e.target.value === '' ? null : num ? +e.target.value : e.target.value }) }, ...opts.map(([v, n]) => el('option', { value: v, textContent: n, selected: v === val }))));
   menu(anchor, el('h3', { textContent: 'Recording' }), el('label', {}, 'Click while recording', el('input', { type: 'checkbox', checked: settings.metronome, onchange: set('metronome') })), pick('Count in', 'count_in', [[0, 'None'], [1, '1 bar'], [2, '2 bars']], settings.count_in, true), pick('Snap notes to', 'grid', [[0, 'Off, keep my timing'], [0.5, '8ths'], [0.25, '16ths'], [1 / 3, 'Triplets']], settings.grid, true),
     el('h3', { textContent: 'Sound output' }), pick('Play through', 'device', [['', 'Windows default'], ...devs.map((d) => [d.id, d.name])], settings.device || ''), el('label', {}, 'Let other apps play sound too', el('input', { type: 'checkbox', checked: settings.share_audio, onchange: set('share_audio') })),
-    el('p', { textContent: a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }), el('h3', { textContent: 'AI' }), pick('Model', 'model', [['claude-opus-5-6', 'Claude Opus 5.6'], ['claude-sonnet-5-6', 'Claude Sonnet 5.6, cheaper']], settings.model));
+    el('p', { textContent: a.device ? `Now ${a.ms.toFixed(1)} ms from key to device. Sharing the output with other apps adds about 35 ms.` : a.error || '' }));
 }
 
-// ---- Bandmate
-let said = null, did = null;
-const add = (n) => { const l = $('log'); l.append(n); l.scrollTop = l.scrollHeight; return n; };
-function aiReady() {
-  if (!S || $('log').children.length || S.ai.ready) return;
-  add(el('div', { className: 'help' }, el('p', {}, 'Luna writes music with Claude. To connect it, add this line to a file named ', el('code', { textContent: '.env' }), ' in Luna’s folder and restart:'), el('p', {}, el('code', { textContent: 'ANTHROPIC_API_KEY=your-key' })), el('p', { textContent: 'Or open that folder in Claude Code and ask it to work on the song that is open here. Everything else works without either.' })));
+// ---- Agents: they talk to Luna from outside, so this only shows who is here, what they did and what to ask
+const quote = (p) => /\s/.test(p) ? `"${p}"` : p;
+async function copy(text, done = 'Copied. Paste it to your agent.') {
+  try { await navigator.clipboard.writeText(text); }
+  catch { const t = el('textarea', { value: text }); document.body.append(t); t.select(); document.execCommand('copy'); t.remove(); }
+  toast(done);
+}
+let hadAgent = false;
+function agents() {
+  const { list, feed } = S.agents, here = list.filter((a) => a.linked || a.state !== 'idle');
+  const says = { working: 'Working', waiting: 'Waiting for you', idle: 'Connected' };
+  $('who').replaceChildren(...here.length ? here.map((a) => el('div', { className: `agent ${a.state}` }, el('b', { textContent: a.name }), el('span', { textContent: says[a.state] }))) : [el('b', { textContent: 'No agent connected' }), el('p', { textContent: 'Claude Code, Codex and other agents can see this song and work on it with you.' })]);
+  const rows = []; let last = null;
+  for (const f of feed) {
+    if (!last || last.agent !== f.agent || f.when - last.when > 300) rows.push(el('h3', {}, f.agent, el('time', { textContent: new Date(f.when * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) })));
+    rows.push(el('div', { textContent: f.text })); last = f;
+  }
+  const box = $('feed'), end = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.replaceChildren(...rows);
+  // The setup steps are for people who have no agent yet; they fold away once one arrives.
+  if (S.fresh) { S.fresh = false; $('link').open = !here.length && !feed.length; ways(); }
+  else if (here.length && !hadAgent) $('link').open = false;
+  hadAgent = here.length > 0;
+  if (end) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+}
+function ways() {
+  const exe = quote(S.cli), way = (name, text, note) => el('div', { className: 'way' }, el('b', { textContent: name }), note ? el('p', { textContent: note }) : null, el('code', { textContent: text }), el('button', { textContent: 'Copy', onclick: () => copy(text, name === 'Any other agent' ? undefined : 'Copied. Run it in a terminal, then restart the agent.') }));
+  $('ways').replaceChildren(el('p', { textContent: 'Run one of these once. Your agent can then open Luna by itself.' }), way('Claude Code', `claude mcp add --scope user luna -- ${exe} mcp`), way('Codex', `codex mcp add luna -- ${exe} mcp`), way('Any other agent', `Work on my music in Luna by running the command ${exe}. Start with its "guide" and "help" commands.`, 'Tell it this if it can run commands.'));
 }
 function ideas() {
   const c = clip && C(clip), mine = c && c.by === 'user' && c.notes.length ? c : song.clips.find((x) => x.by === 'user' && x.notes.length), ai = song.clips.some((x) => x.by === 'ai');
-  const list = !song.tracks.length ? ['Hit me a 4-bar progression on pad with an 808 rock beat, loop it and record my piano on top', 'Something slow and rainy for late at night'] : mine && !ai ? [`Accompany my ${T(mine.track).name} with rich bass and piano`, 'Put a laid-back beat under what I played'] : ai ? ['Turn this loop into a full song', 'Make the drums simpler', 'Balance the mix'] : ['Give me something to play over'];
-  $('ideas').replaceChildren(...list.map((t) => el('button', { textContent: t, onclick: () => { $('say').value = t; $('say').focus(); } })));
+  const list = !song.tracks.length ? ['Hit me a 4-bar progression on pad with an 808 rock beat in Luna, loop it and record my piano on top', 'Back the piano in this MIDI file with a bass line in Luna, repeat it 3 times and export a WAV: '] : mine && !ai ? [`Accompany my ${T(mine.track).name} in Luna with rich bass and piano`, 'Put a laid-back beat under what I played in Luna'] : ai ? ['Turn this loop in Luna into a full song', 'Make the drums in Luna simpler', 'Balance the mix in Luna'] : ['Give me something to play over in Luna'];
+  $('ideas').replaceChildren(el('h3', { textContent: 'Things to ask your agent' }), ...list.map((t) => el('button', { textContent: t.replace(/: $/, ''), onclick: () => copy(t) })));
 }
-function heard(m) {
-  if (m.k === 'tool') { said = null; if (!did) did = add(el('div', { className: 'did' })); did.append(el('div', { textContent: m.text })); $('log').scrollTop = 1e9; }
-  else if (m.k === 'text') { if (!said) { did?.lastChild?.classList.add('end'); did = null; said = add(el('div', { className: 'it' })); } said.textContent += m.text; $('log').scrollTop = 1e9; }
-  else if (m.k === 'thinking') { said = null; if (!did) did = add(el('div', { className: 'did' }, el('div', { textContent: 'Listening to the song' }))); }
-  else { did?.lastChild?.classList.add('end'); said = did = null; busy(false); if (m.k === 'error') add(el('div', { className: 'bad', textContent: m.text })); }
-}
-const busy = (on) => { $('send').textContent = on ? 'Stop' : 'Send'; $('send').dataset.busy = on ? 1 : ''; };
-$('ask').addEventListener('submit', async (e) => {
-  e.preventDefault(); if ($('send').dataset.busy) return post('/api/chat/stop');
-  const text = $('say').value.trim(); if (!text) return $('say').focus();
-  const c = clip && C(clip), t = T(track);
-  const context = `${live.playing ? 'The song is playing.' : 'The song is stopped.'} Cursor at bar ${Math.floor(live.pos / bar()) + 1}.${t ? ` Selected track: ${t.id} "${t.name}".` : ''}${c ? ` Selected clip: ${c.id} "${c.name}".` : ''}`;
-  busy(true); const mine = add(el('div', { className: 'me', textContent: text })); $('say').value = '';
-  if (!await post('/api/chat', { text, context })) { busy(false); mine.remove(); $('say').value = text; }
-});
-$('say').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('ask').requestSubmit(); } });
-$('fresh').onclick = () => { post('/api/chat/new'); $('log').replaceChildren(); busy(false); aiReady(); };
+let told = '';
+function tellSelection() { const now = JSON.stringify([track === 'master' ? null : track, clip]); if (now !== told && ws?.readyState === 1) { told = now; wire({ t: 'select', track: track === 'master' ? null : track, clip }); } }
 
 // ---- Wiring
 $('play').onclick = toggle; $('rec').onclick = record; $('loop').onclick = () => cmd('set_loop', { on: !song.loop.on }); $('undo').onclick = () => cmd('undo'); $('redo').onclick = () => cmd('redo');

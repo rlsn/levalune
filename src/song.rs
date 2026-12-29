@@ -17,8 +17,8 @@ pub struct Note { pub p: u8, pub s: f64, pub d: f64, pub v: u8 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Eq { pub on: bool, pub low: f64, pub mid: f64, pub mid_freq: f64, pub high: f64 }
-impl Default for Eq { fn default() -> Self { Eq { on: true, low: 0.0, mid: 0.0, mid_freq: 1000.0, high: 0.0 } } }
+pub struct Eq { pub on: bool, pub low: f64, pub mid: f64, pub mid_freq: f64, pub high: f64, pub low_cut: f64, pub high_cut: f64 }
+impl Default for Eq { fn default() -> Self { Eq { on: true, low: 0.0, mid: 0.0, mid_freq: 1000.0, high: 0.0, low_cut: 20.0, high_cut: 20000.0 } } }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,7 +176,7 @@ fn clean(notes: &[Note]) -> Res<Vec<Note>> {
 #[derive(Deserialize)] #[serde(untagged)]
 enum Notes { Text(String), List(Vec<Note>) }
 #[derive(Deserialize, Default)] #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct EqArgs { on: Option<bool>, low: Option<f64>, mid: Option<f64>, #[serde(alias = "mid_freq")] mid_freq: Option<f64>, high: Option<f64> }
+struct EqArgs { on: Option<bool>, low: Option<f64>, mid: Option<f64>, #[serde(alias = "mid_freq")] mid_freq: Option<f64>, high: Option<f64>, #[serde(alias = "low_cut")] low_cut: Option<f64>, #[serde(alias = "high_cut")] high_cut: Option<f64> }
 #[derive(Deserialize, Default)] #[serde(deny_unknown_fields)]
 struct CompArgs { on: Option<bool>, threshold: Option<f64>, ratio: Option<f64>, attack: Option<f64>, release: Option<f64>, makeup: Option<f64> }
 #[derive(Deserialize, Default)] #[serde(deny_unknown_fields)]
@@ -216,6 +216,7 @@ fn set(slot: &mut f64, v: Option<f64>, lo: f64, hi: f64) { if let Some(v) = v.fi
 fn set_eq(eq: &mut Eq, a: Option<EqArgs>) {
     let Some(a) = a else { return };
     set(&mut eq.low, a.low, -18.0, 18.0); set(&mut eq.mid, a.mid, -18.0, 18.0); set(&mut eq.mid_freq, a.mid_freq, 100.0, 10000.0); set(&mut eq.high, a.high, -18.0, 18.0);
+    set(&mut eq.low_cut, a.low_cut, 20.0, 2000.0); set(&mut eq.high_cut, a.high_cut, 200.0, 20000.0);
     eq.on = a.on.unwrap_or(eq.on);
 }
 fn set_comp(c: &mut Comp, a: Option<CompArgs>) {
@@ -236,6 +237,8 @@ impl Song {
             master: Master { volume: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 } },
         }
     }
+    /// The same song with nothing but one track sounding.
+    pub fn only(&self, track: &str) -> Song { let mut s = self.clone(); for t in &mut s.tracks { t.solo = false; t.mute = t.id != track; } s }
     pub fn bar(&self) -> f64 { self.time_sig.0 as f64 * 4.0 / self.time_sig.1 as f64 }
     pub fn end(&self) -> f64 { self.clips.iter().map(|c| c.start + c.length).fold(0.0, f64::max) }
     fn at(&self, beat: f64) -> f64 { round(beat / self.bar() + 1.0) }
@@ -513,6 +516,9 @@ impl Song {
         for t in &self.tracks {
             let drums = is_drums(&t.instrument);
             let _ = write!(o, "\nTrack {} \"{}\" {}, {} dB, pan {}, reverb {}, delay {}, EQ low {}/mid {}@{}Hz/high {}", t.id, t.name, t.instrument, t.volume, t.pan, t.reverb, t.delay, t.eq.low, t.eq.mid, t.eq.mid_freq, t.eq.high);
+            if t.eq.low_cut > 20.0 { let _ = write!(o, ", low cut {}Hz", t.eq.low_cut); }
+            if t.eq.high_cut < 20000.0 { let _ = write!(o, ", high cut {}Hz", t.eq.high_cut); }
+            if !t.eq.on { o.push_str(" (EQ off)"); }
             if t.comp.on { let _ = write!(o, ", comp {}dB {}:1", t.comp.threshold, t.comp.ratio); }
             for (on, label) in [(t.mute, "MUTED"), (t.solo, "SOLO"), (t.locked, "LOCKED by the user")] { if on { let _ = write!(o, ", {label}"); } }
             o.push('\n');
@@ -522,7 +528,7 @@ impl Song {
                 let reps = round(c.length / c.loop_len);
                 let key = (!drums && c.by == By::User).then(|| detect_key(c.notes.iter().map(|n| (n.p, n.d)))).flatten();
                 let _ = writeln!(o, "  Clip {} \"{}\" bar {}, {} bars{}, by {}{}", c.id, c.name, self.at(c.start), round(c.loop_len / bar), if reps != 1.0 { format!(" x{reps}") } else { String::new() },
-                    if c.by == By::Ai { "you" } else { "the user" }, key.map_or(String::new(), |k| format!(", sounds like {}", k.name)));
+                    if c.by == By::Ai { "an agent" } else { "the user" }, key.map_or(String::new(), |k| format!(", sounds like {}", k.name)));
                 let text = notes_to_text(&c.notes, drums);
                 let end = if text.len() > 6000 { text[..6000].rfind(';').unwrap_or(6000) } else { text.len() };
                 let _ = writeln!(o, "    {}{}", &text[..end], if end < text.len() { format!(" ... ({} notes in all; read the rest with get_song clip={})", c.notes.len(), c.id) } else { String::new() });

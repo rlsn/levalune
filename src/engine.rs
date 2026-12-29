@@ -267,17 +267,51 @@ impl Render for Engine {
 }
 
 /// Plays the whole song faster than real time into memory, at 48 kHz.
-pub fn bounce(song: &Song, tail: f32) -> Vec<f32> {
+pub fn bounce(song: &Song, tail: f32) -> Vec<f32> { bounce_part(song, 0.0, song.end(), tail) }
+/// Renders from one beat to another, then lets the sound ring for `tail` seconds.
+pub fn bounce_part(song: &Song, from: f64, to: f64, tail: f32) -> Vec<f32> {
     let mut song = song.clone();
     song.looping.on = false;
     let shared = Arc::new(Shared::default());
     let mut e = Engine::new(shared.clone());
     shared.send(Msg::Plan(Box::new(Slots::default().plan(&song))));
-    shared.send(Msg::Play(0.0));
-    let secs = song.end() * 60.0 / song.bpm + tail as f64;
+    shared.send(Msg::Play(from));
+    let secs = (to - from).max(0.0) * 60.0 / song.bpm + tail as f64;
     let mut out = vec![0f32; (secs * bank::RATE as f64) as usize * 2];
     for b in out.chunks_mut(512) { e.process(b); }
     out
+}
+/// What a listener would notice, as numbers: loudness in LUFS (BS.1770), peak in dBFS, and the level
+/// of the lows (under 200 Hz), mids and highs (over 4 kHz) in dB.
+pub struct Measure { pub lufs: f64, pub peak: f64, pub bands: [f64; 3] }
+pub fn measure(samples: &[f32]) -> Measure {
+    let rate = bank::RATE as f64;
+    let hop = (rate * 0.1) as usize;
+    let (mut hops, mut peak) = (vec![0f64; samples.len() / 2 / hop + 1], 0f64);
+    for ch in 0..2 {
+        let mut z = [[0f64; 2]; 2];
+        for (n, f) in samples.chunks_exact(2).enumerate() {
+            let x = f[ch] as f64;
+            peak = peak.max(x.abs());
+            let mut y = x;
+            for (z, (b, a)) in z.iter_mut().zip([([1.53512485958697, -2.69169618940638, 1.19839281085285], [-1.69065929318241, 0.73248077421585]), ([1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621])]) {
+                let o = b[0] * y + z[0]; z[0] = b[1] * y - a[0] * o + z[1]; z[1] = b[2] * y - a[1] * o; y = o;
+            }
+            hops[n / hop] += y * y;
+        }
+    }
+    let bands = [(20.0, 200.0), (200.0, 4000.0), (4000.0, 20000.0)].map(|(low_cut, high_cut)| {
+        let (mut fx, eq) = (EqFx::default(), crate::song::Eq { low_cut, high_cut, ..Default::default() });
+        let mut buf: Vec<[f32; 2]> = samples.chunks_exact(2).map(|f| [f[0], f[1]]).collect();
+        fx.run(&eq, bank::RATE, &mut buf);
+        buf.iter().map(|f| (f[0] * f[0] + f[1] * f[1]) as f64).sum::<f64>()
+    });
+    let db = |power: f64| 10.0 * power.max(1e-12).log10();
+    let blocks: Vec<f64> = hops.windows(4).map(|w| w.iter().sum::<f64>() / (hop * 4) as f64).filter(|p| db(*p) - 0.691 > -70.0).collect();
+    let mean = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let gate = mean(&blocks) / 10.0;
+    let loud: Vec<f64> = blocks.into_iter().filter(|p| *p > gate).collect();
+    Measure { lufs: db(mean(&loud)) - 0.691, peak: 2.0 * db(peak), bands: bands.map(|b| db(b / (samples.len() / 2).max(1) as f64)) }
 }
 pub fn wav(samples: &[f32]) -> Vec<u8> {
     let (rate, bytes) = (bank::RATE as u32, samples.len() as u32 * 3);

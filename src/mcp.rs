@@ -1,37 +1,22 @@
-//! `luna mcp`: lets Claude Code and other agents work on the song that is open in Luna.
+//! `luna mcp`: lets Claude Code, Codex and other agents work on the song that is open in Luna.
 //! It speaks the Model Context Protocol on stdin/stdout and passes each call to the running app.
-use crate::{server::PORT, tools};
+use crate::{agents::friendly, link, tools};
 use serde_json::{Value, json};
-use std::io::{BufRead, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn call(name: &str, args: &Value, group: &str) -> Result<String, String> {
-    let gone = |_| "Luna isn't running. Ask the user to open Luna, then try again.".to_string();
-    let port = std::env::var("LUNA_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT);
-    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(gone)?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let body = json!({ "name": name, "args": args, "group": group }).to_string();
-    write!(s, "POST /api/tool HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(gone)?;
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(gone)?;
-    let text = String::from_utf8_lossy(&raw);
-    let v: Value = text.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).ok_or("Luna gave an unreadable answer.")?;
-    v["text"].as_str().map(str::to_string).ok_or_else(|| v["error"].as_str().unwrap_or("Something went wrong inside Luna.").to_string())
-}
+const ABOUT: &str = "Luna is a MIDI studio on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. If Luna is closed, the first call opens it. Before writing music for the first time in a conversation, call guide. Start each request with get_song: it also says what the user has selected and recorded last. Clips marked \"by the user\" are theirs: build around them. You cannot hear, so run check_song after writing pitched parts and measure_mix when balancing.";
 
-pub fn answer(m: &Value, group: &str) -> Option<Value> {
+pub fn answer(m: &Value, call: impl Fn(&str, &Value) -> Result<String, String>) -> Option<Value> {
     let id = m.get("id")?.clone();
-    let result = match m["method"].as_str().unwrap_or("") {
-        "initialize" => json!({
-            "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": { "tools": {} }, "serverInfo": { "name": "luna", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Luna is a MIDI studio running on the user's computer. These tools change the song that is open in it, and the user sees and hears each change at once and can undo it. Start with get_song. Clips marked \"by the user\" are theirs: build around them. You cannot hear, so run check_song after writing pitched parts."
-        }),
+    let result = match m["method"].as_str()? {
+        "initialize" => json!({ "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": { "tools": {} }, "serverInfo": { "name": "luna", "title": "Luna", "version": env!("CARGO_PKG_VERSION") }, "instructions": ABOUT }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::all().into_iter().map(|t| json!({ "name": t.name, "description": t.about, "inputSchema": t.schema })).collect::<Vec<_>>() }),
+        "tools/list" => json!({ "tools": tools::all().into_iter().map(|t| json!({ "name": t.name, "description": t.about, "inputSchema": t.schema, "annotations": { "readOnlyHint": t.reads, "openWorldHint": false } })).collect::<Vec<_>>() }),
         "tools/call" => {
             let empty = json!({});
-            let (text, bad) = match call(m["params"]["name"].as_str().unwrap_or(""), m["params"].get("arguments").unwrap_or(&empty), group) { Ok(t) => (t, false), Err(e) => (e, true) };
+            let (text, bad) = match call(m["params"]["name"].as_str().unwrap_or(""), m["params"].get("arguments").unwrap_or(&empty)) { Ok(t) => (t, false), Err(e) => (e, true) };
             json!({ "content": [{ "type": "text", "text": text }], "isError": bad })
         }
         _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } })),
@@ -40,14 +25,24 @@ pub fn answer(m: &Value, group: &str) -> Option<Value> {
 }
 
 pub fn run() {
-    let (mut calls, mut last) = (0u32, std::time::Instant::now());
+    let key = format!("mcp{}", std::process::id());
+    let name = Arc::new(Mutex::new(String::new()));
+    let (k, n) = (key.clone(), name.clone());
+    // Lets Luna show who is connected. It never opens Luna by itself; only a tool call does that.
+    std::thread::spawn(move || loop {
+        let name = n.lock().unwrap().clone();
+        if !name.is_empty() { let _ = link::post("/api/hello", &json!({ "key": k, "agent": name })); }
+        std::thread::sleep(Duration::from_secs(if name.is_empty() { 1 } else { 5 }));
+    });
+    let reply = |r: Option<Value>| if let Some(r) = r { let mut o = std::io::stdout().lock(); let _ = writeln!(o, "{r}").and_then(|_| o.flush()); };
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
-        // Calls in quick succession belong to one request, so one undo takes them all back.
-        if last.elapsed() > Duration::from_secs(45) { calls += 1; }
-        let reply = answer(&m, &format!("claude-{}-{calls}", std::process::id()));
-        last = std::time::Instant::now();
-        if let Some(r) = reply { let mut o = std::io::stdout().lock(); if writeln!(o, "{r}").and_then(|_| o.flush()).is_err() { break; } }
+        if m["method"] == "initialize" { let c = &m["params"]["clientInfo"]; *name.lock().unwrap() = friendly(c["name"].as_str().unwrap_or("")); }
+        let (key, name) = (key.clone(), name.lock().unwrap().clone());
+        let go = move |m: &Value| answer(m, |tool, args| link::call(&key, &name, tool, args));
+        // Everything runs in order, except waiting for the user, which must not hold up the rest.
+        if m["params"]["name"] == "wait_for_user" { std::thread::spawn(move || reply(go(&m))); } else { reply(go(&m)); }
     }
+    let _ = link::post("/api/hello", &json!({ "key": key, "gone": true }));
 }

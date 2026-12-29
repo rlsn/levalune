@@ -47,15 +47,24 @@ pub fn router(app: Arc<App>) -> Router {
             blocking(move || app.command(b["name"].as_str().unwrap_or(""), b.get("args").unwrap_or(&json!({})), By::User, b["group"].as_str()).map(|d| json!(d))).await
         }))
         .route("/api/tool", post(|State(app): A, Json(b): Json<Value>| async move {
-            blocking(move || tools::run(&app, b["name"].as_str().unwrap_or(""), b.get("args").unwrap_or(&json!({})), b["group"].as_str().unwrap_or("claude")).map(|t| json!({ "text": t }))).await
+            let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
+            let (key, agent, name) = (s("key"), s("agent"), s("name"));
+            if key.is_empty() || key.contains('#') { return reply(Err("Say which agent is calling.".into())); }
+            blocking(move || tools::run(&app, &key, &agent, &name, b.get("args").unwrap_or(&json!({}))).map(|t| json!({ "text": t }))).await
         }))
-        .route("/api/chat", post(|State(app): A, Json(b): Json<Value>| async move { let r = app.ai.ask(&app, b["text"].as_str().unwrap_or("").into(), b["context"].as_str().unwrap_or("").into()); reply(r.map(|_| json!({}))) }))
-        .route("/api/chat/stop", post(|State(app): A| async move { if app.ai.cancel() { app.tell(json!({ "t": "ai", "k": "done" })); } Json(json!({})) }))
-        .route("/api/chat/new", post(|State(app): A| async move { app.ai.forget(); Json(json!({})) }))
-        .route("/api/import", post(|State(app): A, b: Bytes| async move { blocking(move || app.import(&b).map(|d| json!(d))).await }))
+        .route("/api/hello", post(|State(app): A, Json(b): Json<Value>| async move {
+            if let Some(k) = b["key"].as_str() {
+                let now = app.news_count();
+                let news = app.agents.lock().unwrap().alive(k, b["agent"].as_str().unwrap_or(""), b["gone"] != true, now);
+                if news { app.tell_agents(); }
+            }
+            Json(json!({ "window": app.clients.load(Relaxed) > 0 }))
+        }))
+        .route("/api/show", post(|State(app): A| async move { if let Some(w) = app.window.get() { w(); } Json(json!({})) }))
+        .route("/api/import", post(|State(app): A, b: Bytes| async move { blocking(move || app.import(&b, By::User, None).map(|d| json!(d))).await }))
         .route("/api/export", post(|State(app): A, Json(b): Json<Value>| async move {
             blocking(move || {
-                let path = app.export(b["what"].as_str().unwrap_or(""), b["track"].as_str())?;
+                let path = app.export(b["what"].as_str().unwrap_or(""), b["track"].as_str(), None)?;
                 #[cfg(windows)]
                 if b["reveal"] == true { use std::os::windows::process::CommandExt; let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn(); }
                 Ok(json!({ "path": path.display().to_string(), "name": path.file_name().map(|n| n.to_string_lossy()) }))
@@ -86,6 +95,7 @@ async fn socket(app: Arc<App>, mut ws: WebSocket) {
                             Some("on") => { down.push(p); app.key(true, p, vel, at); }
                             Some("off") => { down.retain(|x| *x != p); app.key(false, p, 0, at); }
                             Some("pedal") => app.shared.send(Msg::Pedal { on: v["on"] == true, at }),
+                            Some("select") => app.select(v["track"].as_str(), v["clip"].as_str()),
                             Some("preview") => app.preview(v["track"].as_str().unwrap_or(""), p, vel),
                             _ => {}
                         }

@@ -2,7 +2,8 @@
 name = "luna"
 version = "0.1.0"
 edition = "2024"
-description = "A MIDI studio where you play an idea and an AI bandmate fills in the rest."
+default-run = "luna"
+description = "A MIDI studio where you play an idea and your AI agent fills in the rest."
 
 [lib]
 name = "luna"
@@ -13,11 +14,14 @@ name = "luna"
 path = "src/main.rs"
 
 [[bin]]
+name = "luna-app"
+path = "src/bin/luna-app.rs"
+
+[[bin]]
 name = "latency"
 path = "src/bin/latency.rs"
 
 [dependencies]
-anthropic = "0.5.0"
 axum = { version = "0.8.9", features = ["ws"] }
 crossbeam-queue = "0.3.14"
 futures-util = "0.3.34"

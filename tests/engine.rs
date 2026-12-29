@@ -103,3 +103,24 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     let mut s = one("pad", "0 4 C4,E4,G4 100"); s.run("update_track", &json!({ "track": "t1", "mute": true }), By::User).unwrap();
     assert!(rms(&bounce(&s, 0.0)) < 1e-6);
 }
+
+/// Noise-like test signal through the cut filters: what is past the cut goes, what is inside stays.
+#[test] fn cut_filters_remove_what_is_past_them() {
+    use luna::{fx::EqFx, song::Eq};
+    let level = |eq: &Eq, f: f32| {
+        let mut fx = EqFx::default();
+        let mut b: Vec<[f32; 2]> = (0..48000).map(|n| [(n as f32 * f * std::f32::consts::TAU / 48000.0).sin(); 2]).collect();
+        for c in b.chunks_mut(256) { fx.run(eq, 48000.0, c); }
+        10.0 * (b[24000..].iter().map(|x| x[0] * x[0]).sum::<f32>() / 24000.0 * 2.0).log10()
+    };
+    let eq = Eq { high_cut: 1000.0, low_cut: 100.0, ..Eq::default() };
+    for (f, want) in [(320.0, 0.0), (1000.0, -3.0), (2000.0, -12.3), (4000.0, -24.5), (100.0, -3.0), (50.0, -12.3)] { let got = level(&eq, f); assert!((got - want).abs() < 0.8, "{f} Hz: {got} dB, expected {want}"); }
+    assert!(level(&Eq::default(), 10000.0).abs() < 0.01 && level(&Eq { on: false, ..eq }, 4000.0).abs() < 0.01);
+}
+/// BS.1770 defines a 997 Hz sine at 0 dBFS in one channel as -3.01 LUFS, so in both it is 0.
+#[test] fn loudness_matches_the_standard() {
+    let s: Vec<f32> = (0..48000 * 3).flat_map(|n| [(n as f64 * 997.0 * std::f64::consts::TAU / 48000.0).sin() as f32 * 0.1; 2]).collect();
+    let m = luna::engine::measure(&s);
+    assert!((m.lufs + 20.0).abs() < 0.1 && (m.peak + 20.0).abs() < 0.1, "{} {}", m.lufs, m.peak);
+    assert!(m.bands[1] > m.bands[0] + 10.0 && m.bands[1] > m.bands[2] + 10.0);
+}
