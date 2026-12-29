@@ -54,7 +54,7 @@ impl Drop for Stream {
 
 /// Fills interleaved stereo f32 frames.
 pub trait Render: Send + 'static {
-    fn start(&mut self, sample_rate: u32);
+    fn start(&mut self, sample_rate: u32, stats: &Arc<Stats>);
     fn render(&mut self, out: &mut [f32]);
 }
 
@@ -193,11 +193,11 @@ fn write(out: *mut u8, frames: &[f32], channels: usize, sample: Sample) {
     }
 }
 
-fn run(open: &Open, render: &mut dyn Render, stats: &Stats, stop: &AtomicBool) -> Result<()> {
+fn run(open: &Open, render: &mut dyn Render, stats: &Arc<Stats>, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let mut task = 0;
         let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
-        render.start(open.rate);
+        render.start(open.rate, stats);
         let mut mix = vec![0f32; open.buffer as usize * 2];
         let exclusive = open.mode == Mode::Exclusive;
         // Shared mode keeps two short periods queued: one playing, one ready.

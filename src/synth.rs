@@ -1,0 +1,223 @@
+//! Voices: one sounding note each. They never allocate, so they are safe on the audio thread.
+use crate::bank::{Bank, RATE, Rng, Sound, Zone, hz};
+use crate::instruments::INSTRUMENTS;
+use std::f32::consts::{PI, TAU};
+
+struct Patch {
+    saws: usize, detune: f32, saw: f32, square: f32, sub: f32,
+    a: f32, d: f32, s: f32, r: f32,
+    cut: f32, sweep: f32, fall: f32, touch: f32, track: f32, q: f32,
+    vibrato: f32, drift: f32, drive: f32, gain: f32,
+}
+const BASE: Patch = Patch { saws: 1, detune: 0.0, saw: 1.0, square: 0.0, sub: 0.0, a: 0.004, d: 0.2, s: 0.8, r: 0.1, cut: 4000.0, sweep: 0.0, fall: 0.2, touch: 1.0, track: 0.4, q: 0.8, vibrato: 0.0, drift: 0.0, drive: 0.0, gain: 0.2 };
+const PAD: Patch = Patch { saws: 5, detune: 13.0, sub: 0.35, a: 0.45, d: 1.0, s: 0.85, r: 0.9, cut: 1150.0, sweep: 0.5, fall: 1.6, drift: 0.35, gain: 0.20, ..BASE };
+const STRINGS: Patch = Patch { saws: 5, detune: 9.0, a: 0.13, d: 0.5, s: 0.9, r: 0.32, cut: 2700.0, vibrato: 7.0, q: 0.7, gain: 0.22, ..BASE };
+const LEAD: Patch = Patch { saws: 2, detune: 7.0, square: 0.35, a: 0.004, d: 0.3, s: 0.8, r: 0.12, cut: 3200.0, sweep: 1.2, fall: 0.25, q: 1.3, vibrato: 11.0, gain: 0.17, ..BASE };
+const PLUCK: Patch = Patch { saws: 3, detune: 8.0, a: 0.002, d: 0.42, s: 0.0, r: 0.2, cut: 900.0, sweep: 2.6, fall: 0.13, q: 1.4, gain: 0.36, ..BASE };
+const SYNBASS: Patch = Patch { saws: 2, detune: 5.0, saw: 0.8, square: 0.4, sub: 0.9, a: 0.003, d: 0.35, s: 0.65, r: 0.07, cut: 320.0, sweep: 2.8, fall: 0.16, q: 1.7, track: 0.3, drive: 1.0, gain: 0.30, ..BASE };
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Off, Sampled(u8), Drum(u8), Patch(u8), Organ, Epiano, Sub }
+
+#[derive(Clone)]
+pub struct Voice {
+    kind: Kind,
+    pub pitch: u8,
+    /// Set while a finger holds the key; such notes ignore `left`.
+    pub live: bool,
+    /// Samples until the note is let go.
+    left: i64,
+    released: bool, choke: bool, pub age: u64,
+    vel: f32, amp: f32, env: f32, rel: f32,
+    zone: usize, pos: f64, step: f64,
+    ph: [f32; 7], lfo: f32, z: [[f32; 2]; 2],
+}
+
+impl Default for Voice {
+    fn default() -> Self { Voice { kind: Kind::Off, pitch: 0, live: false, left: 0, released: false, choke: false, age: 0, vel: 0.0, amp: 0.0, env: 0.0, rel: 1.0, zone: 0, pos: 0.0, step: 0.0, ph: [0.0; 7], lfo: 0.0, z: [[0.0; 2]; 2] } }
+}
+
+fn blep(t: f32, dt: f32) -> f32 {
+    if t < dt { let x = t / dt; x + x - x * x - 1.0 } else if t > 1.0 - dt { let x = (t - 1.0) / dt; x * x + x + x + 1.0 } else { 0.0 }
+}
+fn saw(ph: &mut f32, dt: f32) -> f32 { *ph += dt; if *ph >= 1.0 { *ph -= 1.0; } 2.0 * *ph - 1.0 - blep(*ph, dt) }
+fn read(s: &Sound, pos: f64) -> [f32; 2] {
+    let i = pos as usize; let f = (pos - i as f64) as f32;
+    let (a, b) = (s[i], s[i + 1]);
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+}
+
+impl Voice {
+    pub fn active(&self) -> bool { self.kind != Kind::Off }
+    pub fn released(&self) -> bool { self.released }
+    pub fn is_hat(&self) -> bool { matches!(self.kind, Kind::Drum(_)) && self.pitch == 46 }
+
+    pub fn start(&mut self, inst: usize, pitch: u8, vel: u8, left: Option<i64>, rate: f32, bank: &Bank, seed: u32) {
+        let mut r = Rng(seed | 1);
+        *self = Voice { pitch, live: left.is_none(), left: left.unwrap_or(i64::MAX), vel: vel as f32 / 127.0, ..Voice::default() };
+        for p in &mut self.ph { *p = r.next(); }
+        self.lfo = r.next();
+        let v = self.vel;
+        let shaped = 0.12 + 0.88 * v.powf(1.6);
+        let ratio = (RATE / rate) as f64;
+        let mut sampled = |k: u8, zones: &[Zone]| {
+            self.zone = zones.iter().enumerate().min_by_key(|(_, z)| z.root.abs_diff(pitch)).map_or(0, |z| z.0);
+            self.step = 2f64.powf((pitch as f64 - zones[self.zone].root as f64) / 12.0) * ratio;
+            self.kind = Kind::Sampled(k);
+        };
+        self.amp = shaped;
+        match INSTRUMENTS[inst].id {
+            "piano" => { sampled(0, &bank.piano); self.amp *= 0.80; self.rel = 0.10; }
+            "guitar" => { sampled(1, &bank.guitar); self.amp *= 0.78; self.rel = 0.09; }
+            "bass" => { sampled(2, &bank.bass); self.amp *= 0.52; self.rel = 0.06; }
+            "epiano" => { self.kind = Kind::Epiano; self.amp *= 0.22; self.rel = 0.12; self.ph = [0.0; 7]; }
+            "organ" => { self.kind = Kind::Organ; self.amp = 0.085 * (0.6 + 0.4 * v); self.rel = 0.03; }
+            "sub808" => { self.kind = Kind::Sub; self.amp *= 0.50; self.rel = 0.08; self.ph = [0.0; 7]; }
+            id @ ("kit808" | "kitrock") => {
+                let k = (id == "kitrock") as u8;
+                match bank.kits[k as usize].iter().position(|d| d.0 == nearest_drum(pitch)) { Some(z) => { self.zone = z; self.kind = Kind::Drum(k); } None => return }
+                self.step = ratio; self.amp = 0.8 * v.powf(1.4); self.rel = 0.02; self.live = false; self.left = i64::MAX;
+            }
+            id => { self.kind = Kind::Patch(match id { "pad" => 0, "strings" => 1, "lead" => 2, "pluck" => 3, _ => 4 }); let p = patch(self.kind); self.amp *= p.gain; self.rel = p.r; }
+        }
+    }
+    pub fn release(&mut self) { if !matches!(self.kind, Kind::Drum(_)) { self.released = true; self.live = false; } }
+    /// Fast fade, for stopping and for a closed hat cutting an open one.
+    pub fn choke(&mut self) { self.choke = true; self.released = true; self.live = false; }
+
+    pub fn render(&mut self, out: &mut [[f32; 2]], rate: f32, bank: &Bank) {
+        if self.kind == Kind::Off { return; }
+        let n = out.len();
+        if !self.live && !self.released { self.left -= n as i64; if self.left <= 0 { self.release(); } }
+        let g1 = if self.released { (-(n as f32) / (rate * if self.choke { 0.006 } else { self.rel } * 0.4)).exp() } else { 1.0 };
+        let start = self.amp;
+        self.amp *= g1;
+        let dv = (self.amp - start) / n as f32;
+        let t = self.age as f32 / rate;
+        self.age += n as u64;
+        match self.kind {
+            Kind::Off => {}
+            Kind::Sampled(k) => {
+                let z = &[&bank.piano, &bank.guitar, &bank.bass][k as usize][self.zone];
+                let hard = ((self.vel - 0.3) / 0.6).clamp(0.0, 1.0);
+                let end = z.soft.len().min(z.hard.len()) as f64 - 2.0;
+                let mut g = start;
+                for o in out.iter_mut() {
+                    if self.pos >= end { self.kind = Kind::Off; return; }
+                    let (a, b) = (read(&z.soft, self.pos), read(&z.hard, self.pos));
+                    for c in 0..2 { o[c] += (a[c] + (b[c] - a[c]) * hard) * g; }
+                    g += dv; self.pos += self.step;
+                }
+            }
+            Kind::Drum(k) => {
+                let s = &bank.kits[k as usize][self.zone].1;
+                let mut g = start;
+                for o in out.iter_mut() {
+                    if self.pos >= s.len() as f64 - 2.0 { self.kind = Kind::Off; return; }
+                    let x = read(s, self.pos);
+                    // Softer hits are duller as well as quieter.
+                    for c in 0..2 { self.z[c][0] += (0.25 + 0.75 * self.vel) * (x[c] - self.z[c][0]); o[c] += self.z[c][0] * g; }
+                    g += dv; self.pos += self.step;
+                }
+            }
+            Kind::Organ => {
+                let dt = hz(self.pitch as f32) * 0.5 / rate;
+                let mut g = start;
+                self.lfo = (self.lfo + 6.1 * n as f32 / rate).fract();
+                let w = (TAU * self.lfo).sin() * 0.14;
+                let perc = (-t * 9.0).exp() * 0.8;
+                for (i, o) in out.iter_mut().enumerate() {
+                    self.ph[0] = (self.ph[0] + dt).fract();
+                    let s = |k: f32| (TAU * self.ph[0] * k).sin();
+                    let hi = if dt * 16.0 < 0.45 { s(8.0) * 0.35 + s(12.0) * 0.12 + s(16.0) * 0.15 } else { 0.0 };
+                    let x = s(1.0) * 0.8 + s(2.0) + s(3.0) * 0.75 + s(4.0) * 0.5 + s(6.0) * (0.2 + perc) + hi;
+                    let x = (x * 0.55).tanh() * 1.8 * ((t + i as f32 / rate) * 350.0).min(1.0) * g;
+                    o[0] += x * (1.0 + w); o[1] += x * (1.0 - w); g += dv;
+                }
+            }
+            Kind::Epiano => {
+                let f = hz(self.pitch as f32) / rate;
+                let mut g = start;
+                self.lfo = (self.lfo + 4.6 * n as f32 / rate).fract();
+                let w = (TAU * self.lfo).sin() * 0.22;
+                let key = (self.pitch as f32 - 60.0) / 36.0;
+                let body = (-t * (0.55 + key.max(-0.6) * 0.5).max(0.2)).exp();
+                let index = (0.35 + 1.9 * self.vel * self.vel) * (0.35 + 0.65 * (-t * 3.5).exp()) * (1.0 - key * 0.45).max(0.2);
+                let tine = (-t * 14.0).exp() * 0.22 * self.vel * if f * 14.0 < 0.45 { 1.0 } else { 0.0 };
+                for (i, o) in out.iter_mut().enumerate() {
+                    for (p, k) in self.ph.iter_mut().zip([1.0, 1.0014, 14.0]) { *p = (*p + f * k).fract(); }
+                    let m = (TAU * self.ph[1]).sin() * index;
+                    let x = ((TAU * self.ph[0] + m).sin() + (TAU * self.ph[2]).sin() * tine) * body * ((t + i as f32 / rate) * 700.0).min(1.0) * g;
+                    o[0] += x * (1.0 + w); o[1] += x * (1.0 - w); g += dv;
+                }
+                if body < 1e-4 { self.kind = Kind::Off; }
+            }
+            Kind::Sub => {
+                let f = hz(self.pitch as f32);
+                let mut g = start;
+                for (i, o) in out.iter_mut().enumerate() {
+                    let t = t + i as f32 / rate;
+                    self.ph[0] = (self.ph[0] + f * (1.0 + 3.0 * (-t * 70.0).exp()) / rate).fract();
+                    let e = (-t * 0.9).exp() * (t * 900.0).min(1.0);
+                    let x = (TAU * self.ph[0]).sin() * e;
+                    let x = ((x * 2.4).tanh() * 0.75 + (x * x * x) * 0.2) * g;
+                    o[0] += x; o[1] += x; g += dv;
+                }
+            }
+            Kind::Patch(_) => self.patch(out, rate, start, dv, t),
+        }
+        if self.released && self.amp < 1e-5 { self.kind = Kind::Off; }
+    }
+
+    fn patch(&mut self, out: &mut [[f32; 2]], rate: f32, start: f32, dv: f32, t: f32) {
+        let (p, n) = (patch(self.kind), out.len() as f32);
+        self.lfo = (self.lfo + 5.3 * n / rate).fract();
+        let vib = p.vibrato * ((t - 0.25) * 2.5).clamp(0.0, 1.0) * (TAU * self.lfo).sin();
+        let f = hz(self.pitch as f32 + vib / 100.0);
+        // Amplitude: straight attack, then settle to the sustain level.
+        let e0 = self.env;
+        let e1 = if t < p.a { ((t + n / rate) / p.a).min(1.0) } else { p.s + (e0 - p.s) * (-n / (rate * p.d * 0.4)).exp() };
+        self.env = e1;
+        let sweep = p.sweep * (-t / p.fall).exp() + p.touch * (self.vel - 0.7) + p.track * (self.pitch as f32 - 60.0) / 12.0 + p.drift * (TAU * (t * 0.13 + self.ph[6])).sin();
+        let cut = (p.cut * 2f32.powf(sweep)).clamp(40.0, rate * 0.42);
+        let g = (PI * cut / rate).tan(); let k = 1.0 / p.q; let a1 = 1.0 / (1.0 + g * (g + k));
+        let mut dt = [0f32; 5]; let mut pan = [[0f32; 2]; 5];
+        for i in 0..p.saws {
+            let x = if p.saws > 1 { i as f32 / (p.saws - 1) as f32 * 2.0 - 1.0 } else { 0.0 };
+            dt[i] = f * 2f32.powf(x * p.detune / 1200.0) / rate;
+            pan[i] = [(0.5 - x * 0.35).sqrt() * 1.0, (0.5 + x * 0.35).sqrt()];
+        }
+        let norm = p.saw / (p.saws as f32).sqrt();
+        let (mut amp, mut env, de) = (start, e0, (e1 - e0) / n);
+        for o in out.iter_mut() {
+            let mut x = [0f32; 2];
+            for i in 0..p.saws { let s = saw(&mut self.ph[i], dt[i]) * norm; x[0] += s * pan[i][0]; x[1] += s * pan[i][1]; }
+            if p.square > 0.0 {
+                let b = f / rate;
+                self.ph[5] = (self.ph[5] + b).fract();
+                let q = self.ph[5]; let h = (q + 0.5).fract();
+                let s = (if q < 0.5 { 1.0 } else { -1.0 } + blep(q, b) - blep(h, b)) * p.square * 0.7; x[0] += s; x[1] += s;
+            }
+            if p.sub > 0.0 {
+                // The sub follows the main pitch for bass, so low notes keep their weight.
+                self.pos = (self.pos + (f / rate) as f64 * if p.drive > 0.0 { 1.0 } else { 0.5 }).fract();
+                let s = (TAU * self.pos as f32).sin() * p.sub; x[0] += s; x[1] += s;
+            }
+            for c in 0..2 {
+                let z = &mut self.z[c];
+                let v3 = x[c] - z[1]; let v1 = a1 * z[0] + g * a1 * v3; let v2 = z[1] + g * v1;
+                z[0] = 2.0 * v1 - z[0]; z[1] = 2.0 * v2 - z[1];
+                let y = if p.drive > 0.0 { (v2 * 1.4).tanh() * 0.9 } else { v2 };
+                o[c] += y * env * amp;
+            }
+            amp += dv; env += de;
+        }
+        if p.s == 0.0 && t > p.a && self.env < 1e-4 { self.kind = Kind::Off; }
+    }
+}
+fn patch(k: Kind) -> &'static Patch { match k { Kind::Patch(0) => &PAD, Kind::Patch(1) => &STRINGS, Kind::Patch(2) => &LEAD, Kind::Patch(3) => &PLUCK, _ => &SYNBASS } }
+
+/// Folds the rest of the General MIDI drum map onto the sounds we have.
+pub fn nearest_drum(p: u8) -> u8 {
+    match p { 0..=36 => 36, 40 => 38, 41 | 43 => 41, 44 => 42, 45 | 47 => 45, 48 | 50 => 48, 52 | 55 | 57 => 49, 53 | 59 => 51, 58 | 61..=68 => 37, 69 | 71..=127 => 70, 60 => 37, x => x }
+}

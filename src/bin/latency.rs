@@ -3,7 +3,7 @@ use luna::audio::{self, Mode, Render};
 use std::sync::atomic::Ordering::Relaxed;
 
 struct Silence;
-impl Render for Silence { fn start(&mut self, _: u32) {} fn render(&mut self, _: &mut [f32]) {} }
+impl Render for Silence { fn start(&mut self, _: u32, _: &std::sync::Arc<audio::Stats>) {} fn render(&mut self, _: &mut [f32]) {} }
 
 fn main() {
     let seconds = 3;
