@@ -8,7 +8,7 @@ fn first(s: &str) -> &str { s.split_once(". ").map_or(s.lines().next().unwrap_or
 pub fn help() -> String {
     let mut o = String::from("Luna, a MIDI studio that agents can play.\n\nUsage:\n  luna                        Open Luna\n  luna <command> [key=value]  Change or read the song that is open (works with the window closed too)\n  luna help <command>         What a command takes\n  luna mcp                    Serve the same commands over MCP (stdin and stdout)\n\nCommands:\n");
     for t in all() { let _ = writeln!(o, "  {:<15} {}", t.name, first(&t.about)); }
-    o.push_str("\nValues:\n  luna add_track instrument=pad name=\"Warm pad\" eq.low=-3\n  luna write_clip track=\"Warm pad\" start_bar=1 bars=2 notes=\"0 4 A2,E3,C4 72; 4 4 F2,C4,A3 70\"\n  luna write_clip track=Drums start_bar=1 bars=1 drums.kick=\"X...x...\" drums.snare=\"....X...\"\n  luna set_loop '{\"start_bar\": 1, \"bars\": 4}'     JSON works too; use - to read it from stdin\n\nTracks can be named by id or name. Agents new to Luna should start with: luna guide\n");
+    o.push_str("\nValues:\n  luna add_track instrument=pad name=\"Warm pad\" eq.low=-3\n  luna write_clip track=\"Warm pad\" start_bar=1 bars=2 notes=\"0 4 A2,E3,C4 72; 4 4 F2,C4,A3 70\"\n  luna write_clip track=Drums start_bar=1 bars=1 drums.kick=\"X...x...\" drums.snare=\"....X...\"\n  luna set_loop '{\"start_bar\": 1, \"bars\": 4}'     JSON works too; use - to read it from stdin\n  luna batch - < song.json                         Many changes at once: {\"steps\": [{\"tool\": ..., \"args\": {...}}]}\n\nTracks can be named by id or name. Agents new to Luna should start with: luna guide\n");
     o
 }
 pub fn help_for(t: &Tool) -> String {
@@ -37,15 +37,16 @@ pub fn parse(t: &Tool, words: &[String]) -> Result<Value, String> {
             continue;
         }
         let (key, value) = w.trim_start_matches("--").split_once('=').ok_or_else(|| format!("Write \"{w}\" as key=value. See: luna help {}", t.name))?;
-        let mut path: Vec<String> = key.split('.').map(|k| k.replace('-', "_")).collect();
+        // Setting names may be written with dashes; names of the user's own tracks are left alone.
+        let mut path: Vec<String> = key.split('.').enumerate().map(|(i, k)| if i > 0 && key.starts_with("levels.") { k.to_string() } else { k.replace('-', "_") }).collect();
         let (mut schema, mut at) = (&t.schema, &mut out);
         let last = path.pop().unwrap_or_default();
         let unknown = || format!("{} has no setting \"{key}\". See: luna help {}", t.name, t.name);
         for k in &path {
-            schema = schema["properties"].get(k).ok_or_else(unknown)?;
+            schema = inner(schema, k).ok_or_else(unknown)?;
             at = at.entry(k.clone()).or_insert_with(|| json!({})).as_object_mut().ok_or_else(unknown)?;
         }
-        let kind = schema["properties"].get(&last).ok_or_else(unknown)?["type"].as_str().unwrap_or("string");
+        let kind = inner(schema, &last).ok_or_else(unknown)?["type"].as_str().unwrap_or("string");
         let v = match kind {
             "string" => json!(value),
             "boolean" => match value { "true" | "on" | "yes" | "1" => json!(true), "false" | "off" | "no" | "0" => json!(false), _ => return Err(format!("{key} must be true or false.")) },
@@ -57,6 +58,9 @@ pub fn parse(t: &Tool, words: &[String]) -> Result<Value, String> {
     }
     Ok(Value::Object(out))
 }
+
+/// What a schema says about one key, whether it is listed or any name will do.
+fn inner<'a>(schema: &'a Value, key: &str) -> Option<&'a Value> { schema["properties"].get(key).or_else(|| schema.get("additionalProperties").filter(|a| a.is_object())) }
 
 /// Which agent is running this command, as far as its shell gives away.
 fn who() -> String {

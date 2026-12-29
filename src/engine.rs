@@ -3,9 +3,10 @@
 use crate::MAX_TRACKS;
 use crate::audio::{Render, Stats};
 use crate::bank::{self, Bank};
+use crate::change::{Curve, Knob, Tempo, value};
 use crate::fx::*;
 use crate::instruments;
-use crate::song::{Comp, Eq, Note, Song};
+use crate::song::{Bend, Comp, Eq, Note, Song};
 use crate::synth::Voice;
 use crossbeam_queue::ArrayQueue;
 use std::collections::HashMap;
@@ -17,8 +18,20 @@ const CHUNK: usize = 32;
 const VOICES: usize = 24;
 
 /// The song boiled down to what playback needs.
-pub struct Plan { pub bpm: f64, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub master: (f32, Eq, Comp) }
-pub struct Strip { pub slot: usize, inst: usize, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, notes: Vec<Note> }
+pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub master: (f32, Eq, Comp, Vec<Curve>) }
+pub struct Strip { pub slot: usize, inst: usize, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
+fn gains(on: bool, volume: f64, pan: f64) -> [f32; 2] {
+    let g = if on && volume > -59.9 { db(volume as f32) } else { 0.0 };
+    let a = (pan as f32 + 1.0) * std::f32::consts::FRAC_PI_4;
+    [g * a.cos() * std::f32::consts::SQRT_2, g * a.sin() * std::f32::consts::SQRT_2]
+}
+/// The EQ with any moving cut filters where they are right now.
+fn eq_at(eq: &Eq, curves: &[Curve], beat: f64) -> Eq {
+    let (low, high) = (value(curves, Knob::LowCut, beat), value(curves, Knob::HighCut, beat));
+    let mut e = if eq.on || (low.is_none() && high.is_none()) { eq.clone() } else { Eq::default() };
+    e.low_cut = low.unwrap_or(e.low_cut); e.high_cut = high.unwrap_or(e.high_cut);
+    e
+}
 
 /// Gives each track a channel strip and keeps it there for as long as the track exists.
 #[derive(Default)]
@@ -27,21 +40,21 @@ impl Slots {
     pub fn plan(&mut self, song: &Song) -> Plan {
         self.0.retain(|id, _| song.tracks.iter().any(|t| t.id == *id));
         let solo = song.tracks.iter().any(|t| t.solo);
+        // A line that runs to the end of the song stays where it stopped, so a fade-out does not come back in the last echoes.
+        let hold = |c: &Vec<Curve>| -> Vec<Curve> { c.iter().cloned().map(|mut c| { if let Some(l) = c.points.last().copied().filter(|l| l.0 >= song.end() - 0.01) { c.points.push((1e9, l.1)); } c }).collect() };
         let strips = song.tracks.iter().filter_map(|t| {
             let slot = self.0.get(&t.id).copied().or_else(|| (0..MAX_TRACKS).find(|s| !self.0.values().any(|v| v == s)))?;
             self.0.insert(t.id.clone(), slot);
             let on = !t.mute && (!solo || t.solo);
-            let g = if on && t.volume > -59.9 { db(t.volume as f32) } else { 0.0 };
-            let a = (t.pan as f32 + 1.0) * std::f32::consts::FRAC_PI_4;
             Some(Strip {
-                slot, inst: instruments::index(&t.instrument), gain: [g * a.cos() * std::f32::consts::SQRT_2, g * a.sin() * std::f32::consts::SQRT_2],
+                slot, inst: instruments::index(&t.instrument), on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
                 eq: t.eq.clone(), comp: t.comp.clone(), reverb: t.reverb as f32, delay: t.delay as f32, notes: song.track_notes(&t.id),
             })
         }).collect();
         Plan {
-            bpm: song.bpm, bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips,
+            tempo: song.tempo(), bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips,
             // Tracks start at -6 dB to leave room for more; bring the finished mix back up. The limiter catches the rest.
-            master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone()),
+            master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone(), hold(&song.master.curves)),
         }
     }
     pub fn slot(&self, id: &str) -> Option<usize> { self.0.get(id).copied() }
@@ -80,8 +93,10 @@ impl Shared {
     fn peak(&self, slot: usize, x: f32) { if x > f32::from_bits(self.levels[slot].load(Relaxed)) { self.levels[slot].store(x.to_bits(), Relaxed); } }
 }
 
-struct Channel { voices: [Voice; VOICES], eq: EqFx, comp: CompFx, gain: [f32; 2], quiet: bool, cursor: usize }
-impl Default for Channel { fn default() -> Self { Channel { voices: std::array::from_fn(|_| Voice::default()), eq: EqFx::default(), comp: CompFx::default(), gain: [0.0; 2], quiet: true, cursor: 0 } } }
+struct Channel { voices: [Voice; VOICES], eq: EqFx, comp: CompFx, gain: [f32; 2], quiet: bool,
+    /// Woken from silence, so its level is set at once instead of gliding: a glide would blunt the attack.
+    woken: bool, cursor: usize }
+impl Default for Channel { fn default() -> Self { Channel { voices: std::array::from_fn(|_| Voice::default()), eq: EqFx::default(), comp: CompFx::default(), gain: [0.0; 2], quiet: true, woken: false, cursor: 0 } } }
 
 #[derive(PartialEq, Clone, Copy)]
 enum State { Stopped, Counting, Playing }
@@ -89,7 +104,7 @@ enum State { Stopped, Counting, Playing }
 pub struct Engine {
     shared: Arc<Shared>, stats: Option<Arc<Stats>>, bank: Arc<Bank>, rate: f32,
     plan: Box<Plan>, channels: Box<[Channel]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
-    state: State, recording: bool, pos: f64, taken: f64, metronome: bool, click: (f32, f32, f32),
+    state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, click: (f32, f32, f32),
     live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32,
 }
 
@@ -99,16 +114,17 @@ impl Engine {
         Engine {
             shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(),
             reverb: Reverb::new(rate), delay: Delay::new(rate), eq: EqFx::default(), comp: CompFx::default(), limiter: Limiter::default(),
-            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77,
+            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77,
         }
     }
 
     fn rewind(&mut self) { for s in &self.plan.strips { self.channels[s.slot].cursor = s.notes.partition_point(|n| n.s < self.pos - 1e-9); } }
     fn hush(&mut self) { for c in &mut self.channels { for v in &mut c.voices { if v.active() && !v.live { v.choke(); } } } }
 
-    fn note(&mut self, slot: usize, inst: usize, p: u8, v: u8, left: Option<i64>) {
+    fn note(&mut self, slot: usize, inst: usize, p: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let ch = &mut self.channels[slot];
+        ch.woken |= ch.quiet;
         ch.quiet = false;
         let id = instruments::INSTRUMENTS[inst].id;
         if matches!(id, "kit808" | "kitrock") && matches!(p, 42 | 44 | 46) { for v in &mut ch.voices { if v.active() && v.is_hat() { v.choke(); } } }
@@ -116,14 +132,15 @@ impl Engine {
         let i = ch.voices.iter().position(|v| !v.active()).unwrap_or_else(|| {
             ch.voices.iter().enumerate().max_by_key(|(_, v)| (v.released(), v.age)).map_or(0, |x| x.0)
         });
-        ch.voices[i].start(inst, p, v, left, self.rate, &self.bank, self.seed);
+        ch.voices[i].start(inst, p, v, x, left, self.rate, &self.bank, self.seed);
     }
+    fn bpm(&self) -> f64 { self.plan.tempo.bpm(self.pos) }
     fn inst(&self, slot: usize) -> Option<usize> { self.plan.strips.iter().find(|s| s.slot == slot).map(|s| s.inst) }
 
     /// The beat the player was hearing when they moved, not the one being computed now.
     fn heard(&self, at: Instant) -> f64 {
         let late = self.stats.as_ref().map_or(0.0, |s| s.latency_frames.load(Relaxed) as f64 / self.rate as f64);
-        self.taken - (at.elapsed().as_secs_f64().min(0.5) + late) * self.plan.bpm / 60.0
+        self.taken - (at.elapsed().as_secs_f64().min(0.5) + late) * self.bpm() / 60.0
     }
     fn log(&self, on: bool, p: u8, v: u8, at: Instant) { if self.recording { let _ = self.shared.played.push(Played { on, p, v, beat: self.heard(at) }); } }
     fn lift(&mut self, p: u8, at: Instant) {
@@ -152,22 +169,22 @@ impl Engine {
                 let p = p.min(127);
                 if self.held[p as usize] || self.waiting[p as usize] { self.lift(p, at); }
                 self.held[p as usize] = true; self.waiting[p as usize] = false;
-                self.note(s, i, p, v.max(1), None); self.log(true, p, v.max(1), at);
+                self.note(s, i, p, v.max(1), None, None); self.log(true, p, v.max(1), at);
             }
             Msg::Off { p, at } => { let i = p.min(127) as usize; if self.held[i] { self.held[i] = false; if self.pedal { self.waiting[i] = true; } else { self.lift(p, at); } } }
             Msg::Pedal { on, at } => { self.pedal = on; if !on { for i in 0..128 { if std::mem::take(&mut self.waiting[i]) { self.lift(i as u8, at); } } } }
-            Msg::Preview { slot, p, v } => if let Some(i) = self.inst(slot) { let left = (self.rate * 0.35) as i64; self.note(slot, i, p, v, Some(left)); }
+            Msg::Preview { slot, p, v } => if let Some(i) = self.inst(slot) { let left = (self.rate * 0.35) as i64; self.note(slot, i, p, v, None, Some(left)); }
         }
     }
 
     /// Starts every note between two beats.
     fn trigger(&mut self, to: f64) {
-        let per_beat = self.rate as f64 * 60.0 / self.plan.bpm;
         for k in 0..self.plan.strips.len() {
             let (slot, inst) = (self.plan.strips[k].slot, self.plan.strips[k].inst);
             while let Some(n) = self.plan.strips[k].notes.get(self.channels[slot].cursor).copied().filter(|n| n.s < to - 1e-9) {
                 self.channels[slot].cursor += 1;
-                self.note(slot, inst, n.p, n.v, Some((n.d * per_beat) as i64));
+                let left = self.plan.tempo.seconds(n.s, n.s + n.d) * self.rate as f64;
+                self.note(slot, inst, n.p, n.v, n.x, Some(left as i64));
             }
         }
     }
@@ -178,7 +195,7 @@ impl Engine {
     }
 
     fn advance(&mut self, frames: usize) {
-        let step = frames as f64 * self.plan.bpm / 60.0 / self.rate as f64;
+        let step = frames as f64 * self.bpm() / 60.0 / self.rate as f64;
         match self.state {
             State::Stopped => {}
             State::Counting => {
@@ -218,33 +235,47 @@ impl Engine {
         let (mut mix, mut rev, mut del) = ([[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK]);
         for s in &self.plan.strips {
             let ch = &mut self.channels[s.slot];
-            if ch.quiet { ch.gain = s.gain; continue; }
+            let at = |k| value(&s.curves, k, self.pos);
+            let (mut goal, mut reverb, mut delay) = (s.gain, s.reverb, s.delay);
+            if !s.curves.is_empty() {
+                goal = gains(s.on, s.volume + at(Knob::Volume).unwrap_or(0.0), at(Knob::Pan).unwrap_or(s.pan));
+                reverb = at(Knob::Reverb).map_or(reverb, |x| x as f32); delay = at(Knob::Delay).map_or(delay, |x| x as f32);
+            }
+            if ch.quiet { ch.gain = goal; continue; }
+            if std::mem::take(&mut ch.woken) { ch.gain = goal; }
+            // A few milliseconds of glide, so jumps do not click.
+            let goal = [0, 1].map(|c| if (goal[c] - ch.gain[c]).abs() < 1e-5 { goal[c] } else { ch.gain[c] + (goal[c] - ch.gain[c]) * 0.3 });
             let mut buf = [[0f32; 2]; CHUNK];
             let buf = &mut buf[..n];
             let mut any = false;
             for v in &mut ch.voices { if v.active() { any = true; v.render(buf, self.rate, &self.bank); } }
-            ch.eq.run(&s.eq, self.rate, buf);
+            if s.curves.is_empty() { ch.eq.run(&s.eq, self.rate, buf); } else { ch.eq.run(&eq_at(&s.eq, &s.curves, self.pos), self.rate, buf); }
             ch.comp.run(&s.comp, self.rate, buf);
             let (g0, mut peak) = (ch.gain, 0f32);
             for (i, f) in buf.iter().enumerate() {
                 let t = (i + 1) as f32 / n as f32;
                 for c in 0..2 {
-                    let x = f[c] * (g0[c] + (s.gain[c] - g0[c]) * t);
+                    let x = f[c] * (g0[c] + (goal[c] - g0[c]) * t);
                     peak = peak.max(x.abs());
-                    mix[i][c] += x; rev[i][c] += x * s.reverb; del[i][c] += x * s.delay;
+                    mix[i][c] += x; rev[i][c] += x * reverb; del[i][c] += x * delay;
                 }
             }
-            ch.gain = s.gain;
+            ch.gain = goal;
             if !any && peak < 1e-6 { ch.quiet = true; }
             self.shared.peak(s.slot, peak);
             self.shared.squeeze[s.slot].store(ch.comp.reduction.to_bits(), Relaxed);
         }
         self.reverb.run(&rev[..n], &mut mix[..n]);
-        self.delay.run(&del[..n], &mut mix[..n], (0.75 * 60.0 / self.plan.bpm) as f32 * self.rate);
+        self.delay.run(&del[..n], &mut mix[..n], (0.75 * 60.0 / self.plan.tempo.bpm(self.pos)) as f32 * self.rate);
         let mix = &mut mix[..n];
-        self.eq.run(&self.plan.master.1, self.rate, mix);
+        let moving = &self.plan.master.3;
+        if moving.is_empty() { self.eq.run(&self.plan.master.1, self.rate, mix); } else { self.eq.run(&eq_at(&self.plan.master.1, moving, self.pos), self.rate, mix); }
         self.comp.run(&self.plan.master.2, self.rate, mix);
-        for f in mix.iter_mut() { f[0] *= self.plan.master.0; f[1] *= self.plan.master.0; }
+        let goal = self.plan.master.0 * db(value(moving, Knob::Volume, self.pos).unwrap_or(0.0) as f32);
+        if self.master == 0.0 { self.master = goal; }
+        let (from, to) = (self.master, if (goal - self.master).abs() < 1e-5 { goal } else { self.master + (goal - self.master) * 0.3 });
+        for (i, f) in mix.iter_mut().enumerate() { let g = from + (to - from) * (i + 1) as f32 / n as f32; f[0] *= g; f[1] *= g; }
+        self.master = to;
         if self.click.2 > 1e-4 { for f in mix.iter_mut() { self.click.0 = (self.click.0 + self.click.1 / self.rate).fract(); let x = (std::f32::consts::TAU * self.click.0).sin() * self.click.2; self.click.2 *= 0.9988; f[0] += x; f[1] += x; } }
         self.limiter.run(self.rate, mix);
         let mut peak = 0f32;
@@ -276,7 +307,7 @@ pub fn bounce_part(song: &Song, from: f64, to: f64, tail: f32) -> Vec<f32> {
     let mut e = Engine::new(shared.clone());
     shared.send(Msg::Plan(Box::new(Slots::default().plan(&song))));
     shared.send(Msg::Play(from));
-    let secs = (to - from).max(0.0) * 60.0 / song.bpm + tail as f64;
+    let secs = song.tempo().seconds(from, to.max(from)) + tail as f64;
     let mut out = vec![0f32; (secs * bank::RATE as f64) as usize * 2];
     for b in out.chunks_mut(512) { e.process(b); }
     out

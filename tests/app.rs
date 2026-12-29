@@ -131,3 +131,27 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     assert!(p("add_track", &["volume=loud"]).is_err() && p("add_track", &["pad"]).is_err());
     assert!(cli::help().contains("write_clip") && cli::help_for(tools.iter().find(|t| t.name == "add_track").unwrap()).contains("eq.high_cut"));
 }
+
+#[test] fn balancing_sets_loudness_and_warnings_find_real_trouble() {
+    let (a, dir) = app("mix");
+    let t = |n: &str, v: Value| tools::run(&a, "x", "claude-code", n, &v).unwrap();
+    let part = |i: &str, name: &str, notes: &str| t("batch", json!({ "steps": [{ "tool": "add_track", "args": { "instrument": i, "name": name } }, { "tool": "write_clip", "args": { "track": name, "start_bar": 1, "bars": 2, "notes": notes } }] }));
+    part("lead", "Lead", "0 2 E5 100; 2 2 G5 100; 4 4 A5 100"); part("piano", "Piano", "0 2 A3,C4,E4 80; 2 2 A3,C4,E4 80; 4 2 F3,A3,C4 80; 6 2 F3,A3,C4 80"); part("strings", "Pad", "0 4 A3,C4,E4 60; 4 4 F3,A3,C4 60");
+    t("balance", json!({ "reference": "Piano", "levels": { "Lead": 3, "pad": -20 } }));
+    let mix = t("measure_mix", json!({}));
+    let lufs = |n: &str| -> f64 { let l = mix.lines().find(|l| l.contains(&format!("\"{n}\":"))).unwrap(); l.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap() };
+    assert!((lufs("Lead") - lufs("Piano") - 3.0).abs() < 0.3 && (lufs("Pad") - lufs("Piano") + 20.0).abs() < 0.3, "{mix}");
+    assert!(mix.contains("\"Pad\" is mostly covered") && !mix.contains("\"Lead\" is mostly covered") && !mix.contains("sharp"), "{mix}");
+    // Three requests in a row are one undo, and a batch counts as one change.
+    t("add_track", json!({ "instrument": "lead", "name": "Shrill", "eq": { "low_cut": 2000, "high": 12 } })); t("write_clip", json!({ "track": "Shrill", "start_bar": 1, "bars": 2, "notes": "0 8 E6 120" }));
+    let mix = t("measure_mix", json!({}));
+    assert!(mix.contains("\"Shrill\" may sound sharp"), "{mix}");
+    assert!(tools::run(&a, "x", "", "balance", &json!({ "reference": "Piano", "levels": { "Nobody": 1 } })).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn the_command_line_takes_track_names_as_settings() {
+    let tools = tools::all();
+    let t = tools.iter().find(|t| t.name == "balance").unwrap();
+    let p = cli::parse(t, &["reference=Piano".into(), "levels.Lead-2=3".into()]).unwrap();
+    assert_eq!(p, json!({ "reference": "Piano", "levels": { "Lead-2": 3.0 } }));
+}

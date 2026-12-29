@@ -32,7 +32,7 @@ fn tone(x: &[f32], f: f64) -> f64 {
         for j in jobs { for (id, p, cents, level, peak) in j.join().unwrap() {
             report += &format!("{id:8} note {p:3}: {cents:+4} cents, {level:6.1} dB, peak {peak:.2}\n");
             // Stacked synths are detuned on purpose, so their strongest pitch wanders by a few more cents.
-            let slack = if matches!(id, "pad" | "strings" | "lead" | "pluck" | "synbass") { 20 } else { 5 };
+            let slack = if matches!(id, "pad" | "strings" | "lead" | "pluck" | "synbass" | "trumpet") { 20 } else { 5 };
             if cents.abs() > slack { bad.push(format!("{id} {p} is {cents} cents off")); }
             if !(-23.0..=-7.0).contains(&level) { bad.push(format!("{id} {p} is at {level:.1} dB")); }
             if !(0.02..0.9).contains(&peak) { bad.push(format!("{id} {p} peaks at {peak}")); }
@@ -123,4 +123,55 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     let m = luna::engine::measure(&s);
     assert!((m.lufs + 20.0).abs() < 0.1 && (m.peak + 20.0).abs() < 0.1, "{} {}", m.lufs, m.peak);
     assert!(m.bands[1] > m.bands[0] + 10.0 && m.bands[1] > m.bands[2] + 10.0);
+}
+
+#[test] fn tempo_changes_move_the_notes() {
+    let s = song(&[("set_song", json!({ "bpm": 120 })), ("add_track", json!({ "instrument": "kit808", "reverb": 0, "volume": 0 })), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 1, "repeat": 4, "drums": { "rim": "X..." } })),
+        ("set_tempo", json!({ "changes": [{ "bar": 2, "bpm": 80 }, { "bar": 4, "bpm": 160, "gradual": true }] }))]);
+    let out = mono(&bounce(&s, 0.5));
+    let at = onsets(&out);
+    assert_eq!(at.len(), 16);
+    for (i, a) in at.iter().enumerate() { let want = s.tempo().seconds(0.0, i as f64); let got = (a - at[0]) as f64 / SR; assert!((got - want).abs() < 0.004, "beat {i}: {got:.4} s, expected {want:.4}"); }
+}
+#[test] fn volume_and_filter_lines_are_heard() {
+    let base = |set: &str, points: &str| { let mut s = one("organ", "0 4 A4 90"); s.run("update_clip", &json!({ "clip": "c2", "total_bars": 4 }), By::User).unwrap(); s.run("automate", &json!({ "track": "t1", "setting": set, "points": points }), By::Ai).unwrap(); mono(&bounce(&s, 1.0)) };
+    let at = |x: &[f32], bar: f64| rms(&x[((bar - 1.0) * 96000.0) as usize + 24000..][..24000]);
+    let v = base("volume", "2 0; 4 -24");
+    let db = |a: f32, b: f32| 20.0 * (a / b).log10();
+    assert!((db(at(&v, 2.625), at(&v, 1.0)) + 12.0).abs() < 0.8, "{}", db(at(&v, 2.625), at(&v, 1.0)));
+    assert!(db(at(&v, 4.25), at(&v, 1.0)).abs() < 0.5, "back at the fader after the line ends");
+    // A fade to the very end must not come back while the last note rings.
+    let f = base("volume", "4 0; 5 -60");
+    assert!(rms(&f[4 * 96000..]) < 0.002, "{}", rms(&f[4 * 96000..]));
+    let c = base("high_cut", "2 300; 4 20000");
+    let bright = |bar: f64| tone(&c[((bar - 1.0) * 96000.0) as usize + 4800..][..9600], 1760.0);
+    assert!(bright(2.0) < bright(1.0) * 0.1 && bright(3.8) > bright(1.0) * 0.7, "{} {} {}", bright(1.0), bright(2.0), bright(3.8));
+}
+#[test] fn notes_slide_and_shake() {
+    let pitch = |x: &[f32], near: f64| (-100i32..=100).map(|c| c * 5).max_by(|a, b| tone(x, near * 2f64.powf(*a as f64 / 1200.0)).total_cmp(&tone(x, near * 2f64.powf(*b as f64 / 1200.0)))).unwrap();
+    for id in ["trumpet", "bass", "organ"] {
+        let (p, f) = if id == "bass" { ("A3", 220.0) } else { ("A4", 440.0) };
+        let b = mono(&bounce(&one(id, &format!("0 2 {p} 100 in-12 out-12 vib0")), 0.0));
+        // One second long: starts an octave down, sits on the note, ends an octave down.
+        let part = |from: f64, len: f64| &b[(from * SR) as usize..((from + len) * SR) as usize];
+        assert!(tone(part(0.0, 0.05), f / 2.0) > tone(part(0.0, 0.05), f), "{id} did not start low");
+        assert!(pitch(part(0.3, 0.3), f).abs() <= 10, "{id} is {} cents off", pitch(part(0.3, 0.3), f));
+        assert!(tone(part(0.955, 0.045), f / 2.0) > tone(part(0.955, 0.045), f) * 1.2, "{id} did not fall");
+    }
+    let plain = mono(&bounce(&one("organ", "0 4 A4 100"), 0.0)); let shaken = mono(&bounce(&one("organ", "0 4 A4 100 vib80"), 0.0));
+    assert!(tone(&shaken[48000..86400], 440.0) < 0.6 * tone(&plain[48000..86400], 440.0));
+}
+/// The share of sound in each harmonic, printed for tuning; a trumpet's strongest ones sit near 1 to 1.5 kHz.
+#[test] fn the_trumpet_is_brassy() {
+    let mut spec = vec![];
+    for (p, v) in [("A4", 60), ("A4", 110), ("A5", 100), ("E6", 100)] {
+        let out = mono(&bounce(&one("trumpet", &format!("0 4 {p} {v} vib0")), 0.0));
+        let f = bank::hz(luna::theory::parse_pitch(p).unwrap() as f32) as f64;
+        let h: Vec<f64> = (1..=12).filter(|k| *k as f64 * f < 16000.0).map(|k| (0..8).map(|i| tone(&out[24000 + i * 3000..][..3000], f * k as f64)).sum()).collect(); // short windows, because the two detuned waves drift apart
+        let top = h.iter().fold(0.0f64, |a, b| a.max(*b));
+        println!("{p} {v:3}: {}", h.iter().map(|x| format!("{:.0}", 20.0 * (x / top).log10())).collect::<Vec<_>>().join(" "));
+        spec.push(h.iter().map(|x| 20.0 * (x / top).log10()).collect::<Vec<_>>());
+    }
+    assert!(spec[1][5] > spec[0][5] + 3.0, "harder notes must be brighter");
+    assert!(spec[1][1] > -4.0 && spec[1][2] > -6.0 && spec[1][9] < -14.0, "{:?}", spec[1]);
 }

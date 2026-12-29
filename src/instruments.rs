@@ -10,6 +10,7 @@ pub const INSTRUMENTS: &[Instrument] = &[
     i("pad", "Pad", (36, 90), 89, "soft slow-attack synth; long sustained chords"),
     i("strings", "Strings", (36, 96), 48, "string ensemble; sustained lines and chords"),
     i("lead", "Synth lead", (48, 96), 81, "bright lead; melodies and hooks"),
+    i("trumpet", "Trumpet", (52, 94), 56, "bright brass with vibrato; bold melodies, fanfares, video-game leads"),
     i("pluck", "Pluck", (40, 96), 45, "short synth pluck; arpeggios and riffs"),
     i("guitar", "Guitar", (40, 84), 25, "plucked acoustic guitar; picking and strums"),
     i("bass", "Bass guitar", (28, 60), 33, "round finger bass; most styles"),
@@ -33,6 +34,6 @@ pub fn drum_name(p: u8) -> Option<&'static str> { DRUMS.iter().find(|d| d.1 == p
 pub fn for_program(program: u8) -> &'static str {
     match program {
         0..=3 => "piano", 4..=7 => "epiano", 8..=15 => "pluck", 16..=23 => "organ", 24..=31 => "guitar", 32..=37 => "bass",
-        38..=39 => "synbass", 40..=55 => "strings", 56..=87 => "lead", 88..=95 => "pad", _ => "pluck",
+        38..=39 => "synbass", 40..=55 => "strings", 56..=63 => "trumpet", 64..=87 => "lead", 88..=95 => "pad", _ => "pluck",
     }
 }

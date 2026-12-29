@@ -1,6 +1,7 @@
-//! The song and every way to change it. The window, the in-app AI and Claude Code all go through
+//! The song and every way to change it. The window and every agent go through
 //! [`Song::run`], so anything one of them does the others can see and undo.
 //! Times are in beats (quarter notes); a note's start counts from the start of its clip.
+use crate::change::{Curve, Knob, Tempo, TempoChange};
 use crate::instruments::{DRUMS, INSTRUMENTS, drum_name, drum_pitch, instrument, is_drums};
 use crate::theory::{detect_key, parse_key, parse_pitch, pitch_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -13,7 +14,16 @@ const EPS: f64 = 1e-6;
 pub const COLORS: [&str; 8] = ["#5b6ee1", "#d9623f", "#2f9e83", "#c2478f", "#c08a1e", "#7a55c7", "#3388b8", "#8a9a2b"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Note { pub p: u8, pub s: f64, pub d: f64, pub v: u8 }
+pub struct Note { pub p: u8, pub s: f64, pub d: f64, pub v: u8, #[serde(default, skip_serializing_if = "Option::is_none")] pub x: Option<Bend> }
+/// How a note moves in pitch: slides in from and out to this many semitones away, and vibrato in cents (none = the instrument's own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bend { #[serde(rename = "in")] pub from: f32, #[serde(rename = "out")] pub to: f32, #[serde(skip_serializing_if = "Option::is_none")] pub vib: Option<f32> }
+impl Bend { fn clean(self) -> Option<Bend> {
+    let c = |x: f32, m: f32| if x.is_finite() { (x.clamp(-m, m) * 100.0).round() / 100.0 } else { 0.0 };
+    let b = Bend { from: c(self.from, 24.0), to: c(self.to, 24.0), vib: self.vib.map(|v| c(v, 200.0).max(0.0)) };
+    (b != Bend::default()).then_some(b)
+} }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -30,6 +40,7 @@ pub struct Track {
     pub id: String, pub name: String, pub instrument: String, pub volume: f64, pub pan: f64,
     #[serde(default)] pub mute: bool, #[serde(default)] pub solo: bool, #[serde(default)] pub locked: bool,
     pub color: String, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, pub reverb: f64, pub delay: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,17 +59,20 @@ pub struct Clip {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Section { pub name: String, pub start: f64, pub length: f64 }
+pub struct Section { pub name: String, pub start: f64, pub length: f64,
+    /// Empty when the section is in the song's own key.
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub key: String }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Loop { pub on: bool, pub start: f64, pub end: f64 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Master { pub volume: f64, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp }
+pub struct Master { pub volume: f64, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve> }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
     pub version: u32, pub title: String, pub bpm: f64, pub time_sig: (u8, u8), pub key: String, pub next_id: u32,
     #[serde(rename = "loop")] pub looping: Loop, pub sections: Vec<Section>, pub tracks: Vec<Track>, pub clips: Vec<Clip>, pub master: Master,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub tempo: Vec<TempoChange>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +86,13 @@ impl From<String> for Done { fn from(text: String) -> Self { Done { text, id: No
 fn round(x: f64) -> f64 { (x * 1e4).round() / 1e4 }
 
 impl Clip {
+    /// What sounds between two beats, as a clip of its own.
+    fn part(&self, from: f64, to: f64, id: String) -> Clip {
+        Clip {
+            id, start: round(from), length: round(to - from), loop_len: round(to - from), takes: vec![], take: 0,
+            notes: self.sounding().into_iter().filter(|n| n.s >= from - EPS && n.s < to - EPS).map(|n| Note { s: round(n.s - from), d: round(n.d.min(to - n.s)), ..n }).collect(), ..self.clone()
+        }
+    }
     /// Every sounding note at its place in the song, with repeats unrolled.
     pub fn sounding(&self) -> Vec<Note> {
         let (mut out, mut k) = (vec![], 0.0);
@@ -103,14 +124,18 @@ pub fn parse_notes(text: &str) -> Res<Vec<Note>> {
     for line in text.split([';', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let read = || {
-            if !(3..=4).contains(&parts.len()) { return None; }
-            let vel = parts.get(3).map_or(Some(88), |v| v.parse::<f64>().ok().filter(|v| (1.0..=127.0).contains(v)).map(|v| v.round() as u8))?;
-            Some((number(parts[0])?, number(parts[1]).filter(|d| *d > 0.0)?, vel))
+            let (mut vel, mut bend) = (88, Bend::default());
+            for (i, w) in parts.iter().enumerate().skip(3) {
+                let n = |t: &str| t.parse::<f32>().ok().filter(|x| x.is_finite());
+                if let Some(t) = w.strip_prefix("in") { bend.from = n(t)?; } else if let Some(t) = w.strip_prefix("out") { bend.to = n(t)?; } else if let Some(t) = w.strip_prefix("vib") { bend.vib = Some(n(t)?); }
+                else if i == 3 { vel = w.parse::<f64>().ok().filter(|v| (1.0..=127.0).contains(v))?.round() as u8; } else { return None; }
+            }
+            Some((number(parts.first()?)?, number(parts.get(1)?).filter(|d| *d > 0.0)?, vel, parts.get(2)?, bend.clean()))
         };
-        let Some((s, d, v)) = read() else { return Err(format!("Can't read the note \"{line}\". Write: start length pitch(,pitch) velocity, for example \"0 2 C3,E3,G3 80\".")) };
-        for name in parts[2].split(',') {
+        let Some((s, d, v, pitches, x)) = read() else { return Err(format!("Can't read the note \"{line}\". Write: start length pitch(,pitch) velocity, for example \"0 2 C3,E3,G3 80\". After the velocity a note may have in-2 (slides up into it from 2 semitones below), out-5 (falls 5 at the end) and vib40 (vibrato in cents).")) };
+        for name in pitches.split(',') {
             let p = parse_pitch(name).or_else(|| drum_pitch(&name.to_lowercase())).ok_or_else(|| format!("Unknown pitch \"{name}\" in \"{line}\". Use names like C4, F#3 or Bb2."))?;
-            out.push(Note { p, s: round(s), d: round(d).max(0.02), v });
+            out.push(Note { p, s: round(s), d: round(d).max(0.02), v, x });
         }
     }
     Ok(out)
@@ -119,11 +144,16 @@ pub fn notes_to_text(notes: &[Note], drums: bool) -> String {
     let short = |x: f64| ((x * 1000.0).round() / 1000.0).to_string();
     let mut sorted = notes.to_vec();
     sort(&mut sorted);
-    let mut groups: Vec<(String, u8, Vec<String>)> = vec![];
-    let mut at: HashMap<(String, u8), usize> = HashMap::new();
+    let mut groups: Vec<(String, String, Vec<String>)> = vec![];
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
     for n in sorted {
         let time = format!("{} {}", short(n.s), short(n.d));
-        let i = *at.entry((time.clone(), n.v)).or_insert_with(|| { groups.push((time, n.v, vec![])); groups.len() - 1 });
+        let mut how = n.v.to_string();
+        if let Some(b) = n.x {
+            for (k, v) in [("in", b.from), ("out", b.to)] { if v != 0.0 { let _ = write!(how, " {k}{v:+}"); } }
+            if let Some(v) = b.vib { let _ = write!(how, " vib{v}"); }
+        }
+        let i = *at.entry((time.clone(), how.clone())).or_insert_with(|| { groups.push((time, how, vec![])); groups.len() - 1 });
         groups[i].2.push(if drums { drum_name(n.p).map(str::to_string) } else { None }.unwrap_or_else(|| pitch_name(n.p)));
     }
     groups.iter().map(|(t, v, ps)| format!("{t} {} {v}", ps.join(","))).collect::<Vec<_>>().join("; ")
@@ -139,7 +169,7 @@ fn parse_drums(lanes: &HashMap<String, String>, loop_len: f64, per_beat: f64) ->
         if steps.is_empty() || steps.iter().any(|c| !"Xxo.-".contains(*c)) { return Err(format!("The drum pattern for {name} may only use X (accent), x (hit), o (soft) and . (rest).")); }
         for i in 0..(loop_len * per_beat).round() as usize {
             let v = match steps[i % steps.len()] { 'X' => 118, 'x' => 96, 'o' => 50, _ => continue };
-            notes.push(Note { p, s: round(i as f64 * step), d: round(step), v });
+            notes.push(Note { p, s: round(i as f64 * step), d: round(step), v, x: None });
         }
     }
     sort(&mut notes);
@@ -168,7 +198,7 @@ fn humanize(notes: &mut [Note], amount: f64) {
 fn clean(notes: &[Note]) -> Res<Vec<Note>> {
     notes.iter().map(|n| {
         if n.p > 127 || !n.s.is_finite() || !n.d.is_finite() || n.d <= 0.0 { return Err("Those notes are not valid.".to_string()); }
-        Ok(Note { p: n.p, s: round(n.s.max(0.0)), d: round(n.d.max(0.02)), v: n.v.clamp(1, 127) })
+        Ok(Note { p: n.p, s: round(n.s.max(0.0)), d: round(n.d.max(0.02)), v: n.v.clamp(1, 127), x: n.x.and_then(Bend::clean) })
     }).collect()
 }
 
@@ -203,9 +233,23 @@ struct SplitArgs { clip: String, at: f64 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct RecordArgs { track: String, start: f64, length: f64, takes: Vec<Vec<Note>> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-struct SectionArg { name: String, start_bar: f64, bars: f64 }
+struct SectionArg { name: String, start_bar: f64, bars: f64, key: Option<String> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct SectionsArgs { sections: Vec<SectionArg> }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct CopyArgs { from_bar: f64, bars: f64, to_bar: f64, times: Option<u32>, transpose: Option<i32>, tracks: Option<Vec<String>>, replace: Option<bool>, name: Option<String> }
+#[derive(Deserialize)] #[serde(untagged)]
+enum Points { Text(String), List(Vec<(f64, f64)>) }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct AutomateArgs { track: String, setting: Knob, points: Points }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct TempoArg { bar: f64, bpm: f64, #[serde(default)] gradual: bool }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct TempoArgs { changes: Vec<TempoArg> }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct Step { tool: String, #[serde(default)] args: Value }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct BatchArgs { steps: Vec<Step> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct LoopArgs { on: Option<bool>, start_bar: Option<f64>, bars: Option<f64>, start: Option<f64>, end: Option<f64> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
@@ -227,6 +271,16 @@ fn set_comp(c: &mut Comp, a: Option<CompArgs>) {
 }
 fn cut(s: &str, n: usize) -> String { s.trim().chars().take(n).collect() }
 
+/// The commands an agent may combine in one batch.
+pub const EDITS: [&str; 14] = ["set_song", "set_tempo", "add_track", "update_track", "delete_track", "write_clip", "update_clip", "duplicate_clip", "delete_clip", "copy_section", "automate", "set_sections", "set_loop", "set_master"];
+/// A new line takes the place of any it overlaps.
+fn add_curve(curves: &mut Vec<Curve>, new: Curve) {
+    let (a, b) = new.span();
+    curves.retain(|c| c.set != new.set || c.span().1 <= a + EPS || c.span().0 >= b - EPS);
+    curves.push(new);
+    curves.sort_by(|x, y| x.span().0.total_cmp(&y.span().0));
+}
+
 impl Default for Song { fn default() -> Self { Song::new("Untitled") } }
 
 impl Song {
@@ -234,13 +288,17 @@ impl Song {
         Song {
             version: 1, title: title.into(), bpm: 100.0, time_sig: (4, 4), key: String::new(), next_id: 1, looping: Loop { on: false, start: 0.0, end: 16.0 },
             sections: vec![], tracks: vec![], clips: vec![],
-            master: Master { volume: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 } },
+            master: Master { volume: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 }, curves: vec![] },
+            tempo: vec![],
         }
     }
     /// The same song with nothing but one track sounding.
     pub fn only(&self, track: &str) -> Song { let mut s = self.clone(); for t in &mut s.tracks { t.solo = false; t.mute = t.id != track; } s }
     pub fn bar(&self) -> f64 { self.time_sig.0 as f64 * 4.0 / self.time_sig.1 as f64 }
     pub fn end(&self) -> f64 { self.clips.iter().map(|c| c.start + c.length).fold(0.0, f64::max) }
+    pub fn tempo(&self) -> Tempo { Tempo { base: self.bpm, changes: self.tempo.clone() } }
+    /// The key at a beat: the section's own, or else the song's.
+    fn key_at(&self, beat: f64) -> &str { self.sections.iter().rfind(|s| !s.key.is_empty() && beat >= s.start - EPS && beat < s.start + s.length - EPS).map_or(&self.key, |s| &s.key) }
     fn at(&self, beat: f64) -> f64 { round(beat / self.bar() + 1.0) }
     pub fn track_notes(&self, id: &str) -> Vec<Note> {
         let mut n: Vec<Note> = self.clips.iter().filter(|c| c.track == id).flat_map(Clip::sounding).collect();
@@ -254,7 +312,9 @@ impl Song {
         })
     }
     fn clip_at(&self, id: &str) -> Res<usize> {
-        self.clips.iter().position(|c| c.id == id).ok_or_else(|| {
+        // A name will do when only one clip has it.
+        let named = || { let mut v = self.clips.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(id)); v.next().filter(|_| v.next().is_none()).map(|x| x.0) };
+        self.clips.iter().position(|c| c.id == id).or_else(named).ok_or_else(|| {
             let all: Vec<_> = self.clips.iter().map(|c| format!("{} ({})", c.id, c.name)).collect();
             format!("No clip \"{id}\". Clips: {}.", if all.is_empty() { "none yet".into() } else { all.join(", ") })
         })
@@ -300,7 +360,7 @@ impl Song {
                 let id = self.id("t");
                 self.tracks.push(Track {
                     id: id.clone(), name: inst.label.into(), instrument: kind, volume: -6.0, pan: 0.0, mute: false, solo: false, locked: false,
-                    color: COLORS[self.tracks.len() % COLORS.len()].into(), eq: Eq::default(), comp: Comp::default(), reverb, delay: 0.0,
+                    color: COLORS[self.tracks.len() % COLORS.len()].into(), eq: Eq::default(), comp: Comp::default(), reverb, delay: 0.0, curves: vec![],
                 });
                 let t = self.tracks.last_mut().unwrap();
                 settings(t, a);
@@ -425,13 +485,9 @@ impl Song {
                 self.guard(self.track_at(&self.clips[i].track)?, by)?;
                 let c = self.clips[i].clone();
                 if !(a.at > c.start + EPS && a.at < c.start + c.length - EPS) { return Err("Split inside the clip.".into()); }
-                let part = |from: f64, to: f64, id: String| Clip {
-                    id, start: round(from), length: round(to - from), loop_len: round(to - from), takes: vec![], take: 0,
-                    notes: c.sounding().into_iter().filter(|n| n.s >= from - EPS && n.s < to - EPS).map(|n| Note { s: round(n.s - from), d: round(n.d.min(to - n.s)), ..n }).collect(), ..c.clone()
-                };
                 let id = self.id("c");
-                self.clips[i] = part(c.start, a.at, c.id.clone());
-                self.clips.push(part(a.at, c.start + c.length, id.clone()));
+                self.clips[i] = c.part(c.start, a.at, c.id.clone());
+                self.clips.push(c.part(a.at, c.start + c.length, id.clone()));
                 Ok(Done { text: format!("Split into {} and {id}.", c.id), id: Some(id) })
             }
             "delete_clip" => {
@@ -458,7 +514,8 @@ impl Song {
                 let a: SectionsArgs = args(v)?;
                 self.sections = a.sections.into_iter().map(|s| {
                     if !(s.start_bar >= 1.0 && s.bars > 0.0) { return Err("Each section needs start_bar (from 1) and bars.".to_string()); }
-                    Ok(Section { name: cut(&s.name, 30), start: round((s.start_bar - 1.0) * bar), length: round(s.bars * bar) })
+                    let key = match s.key.filter(|k| !k.trim().is_empty()) { Some(k) => parse_key(&k).ok_or_else(|| format!("Can't read the key \"{k}\". Write it like \"A minor\" or \"Eb major\"."))?.name, None => String::new() };
+                    Ok(Section { name: cut(&s.name, 30), start: round((s.start_bar - 1.0) * bar), length: round(s.bars * bar), key })
                 }).collect::<Res<_>>()?;
                 self.sections.sort_by(|a, b| a.start.total_cmp(&b.start));
                 Ok(format!("Set {} sections.", self.sections.len()).into())
@@ -478,14 +535,113 @@ impl Song {
                 set_comp(&mut self.master.comp, a.comp);
                 Ok("Updated the master.".to_string().into())
             }
+            "copy_section" => self.copy_section(args(v)?, by),
+            "automate" => {
+                let a: AutomateArgs = args(v)?;
+                let points = match a.points {
+                    Points::List(l) => l,
+                    Points::Text(t) => t.split([';', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(|x| {
+                        let mut w = x.split_whitespace().map(|n| n.parse::<f64>().ok());
+                        match (w.next().flatten(), w.next().flatten(), w.next()) { (Some(b), Some(v), None) => Ok((b, v)), _ => Err(format!("Can't read the point \"{x}\". Write: bar value; bar value, for example \"25 -12; 33 0\".")) }
+                    }).collect::<Res<_>>()?,
+                };
+                let master = a.track.eq_ignore_ascii_case("master");
+                if master && !matches!(a.setting, Knob::Volume | Knob::LowCut | Knob::HighCut) { return Err("The master can change volume, low_cut and high_cut.".into()); }
+                let (name, curves) = if master { ("the whole mix".to_string(), &mut self.master.curves) } else { let i = self.track_at(&a.track)?; self.guard(i, by)?; let t = &mut self.tracks[i]; (format!("\"{}\"", t.name), &mut t.curves) };
+                let set = a.setting.name();
+                if points.is_empty() { curves.retain(|c| c.set != a.setting); return Ok(format!("Removed the {set} changes on {name}.").into()); }
+                let (lo, hi) = a.setting.range();
+                if points.len() < 2 || points.len() > 500 || points.iter().any(|p| !(p.0 >= 1.0 && p.0 < 1e4 && p.1.is_finite())) { return Err("Give at least two points, each a bar (from 1) and a value.".into()); }
+                if let Some(p) = points.iter().find(|p| !(lo..=hi).contains(&p.1)) { return Err(format!("{} is out of range: {set} goes from {lo} to {hi}.", p.1)); }
+                if points.windows(2).any(|w| w[1].0 < w[0].0) { return Err("Put the points in order of time.".into()); }
+                let text = format!("{set} on {name} now goes {} from bar {} to {}.", points.iter().map(|p| p.1.to_string()).collect::<Vec<_>>().join(" to "), points[0].0, points[points.len() - 1].0);
+                let mut points: Vec<(f64, f64)> = points.iter().map(|p| (round((p.0 - 1.0) * bar), p.1)).collect();
+                // Two points in one place are a jump; keep them a hair apart so there is always a line to follow.
+                for i in 1..points.len() { if points[i].0 <= points[i - 1].0 { points[i].0 = round(points[i - 1].0 + 0.001); } }
+                add_curve(curves, Curve { set: a.setting, points });
+                Ok(text.into())
+            }
+            "set_tempo" => {
+                let a: TempoArgs = args(v)?;
+                let mut t = a.changes.into_iter().map(|c| {
+                    if !(c.bar >= 1.0 && c.bar < 1e4 && (30.0..=260.0).contains(&c.bpm)) { return Err("Each change needs a bar (from 1) and a bpm from 30 to 260.".to_string()); }
+                    Ok(TempoChange { at: round((c.bar - 1.0) * bar), bpm: c.bpm, gradual: c.gradual })
+                }).collect::<Res<Vec<_>>>()?;
+                t.sort_by(|a, b| a.at.total_cmp(&b.at));
+                if t.windows(2).any(|w| w[1].at - w[0].at < 0.01) { return Err("Two tempo changes are in the same place.".into()); }
+                self.tempo = t;
+                Ok(if self.tempo.is_empty() { format!("Steady tempo, {} BPM.", self.bpm) } else { format!("Set {} tempo change(s).", self.tempo.len()) }.into())
+            }
+            "batch" => {
+                let a: BatchArgs = args(v)?;
+                if a.steps.is_empty() { return Err("Give at least one step.".into()); }
+                let mut out = vec![];
+                for (i, s) in a.steps.iter().enumerate() {
+                    if !EDITS.contains(&s.tool.as_str()) { return Err(format!("Step {}: \"{}\" cannot be part of a batch. Nothing was changed. Use: {}.", i + 1, s.tool, EDITS.join(", "))); }
+                    let empty = serde_json::json!({});
+                    let d = self.apply(&s.tool, if s.args.is_null() { &empty } else { &s.args }, by).map_err(|e| format!("Step {} ({}): {e} Nothing was changed.", i + 1, s.tool))?;
+                    out.push(d.text);
+                }
+                Ok(out.join("\n").into())
+            }
             _ => Err(format!("Unknown command \"{name}\".")),
         }
+    }
+
+    fn copy_section(&mut self, a: CopyArgs, by: By) -> Res<Done> {
+        let bar = self.bar();
+        let (times, up) = (a.times.unwrap_or(1), a.transpose.unwrap_or(0));
+        if !(a.from_bar >= 1.0 && a.to_bar >= 1.0 && a.bars > 0.0 && a.bars <= 1000.0 && (1..=64).contains(&times)) { return Err("Give from_bar and to_bar (from 1), and bars.".into()); }
+        let (from, len, to) = (round((a.from_bar - 1.0) * bar), round(a.bars * bar), round((a.to_bar - 1.0) * bar));
+        let (end, last) = (round(from + len), round(to + len * times as f64));
+        if to < end - EPS && last > from + EPS { return Err("The copy would land on the bars it is copied from.".into()); }
+        let named = a.tracks.is_some();
+        let list = match a.tracks { Some(t) => t.iter().map(|t| self.track_at(t)).collect::<Res<Vec<_>>>()?, None => (0..self.tracks.len()).collect() };
+        let (mut copied, mut skipped) = (0, vec![]);
+        for i in list {
+            let (id, name, drums) = (self.tracks[i].id.clone(), self.tracks[i].name.clone(), is_drums(&self.tracks[i].instrument));
+            let source: Vec<Clip> = self.clips.iter().filter(|c| c.track == id && c.start < end - EPS && c.start + c.length > from + EPS).cloned().collect();
+            let curves: Vec<Curve> = self.tracks[i].curves.iter().filter_map(|c| c.part(from, end, 0.0)).collect();
+            if source.is_empty() && curves.is_empty() { continue; }
+            if let Err(e) = self.guard(i, by) { if named { return Err(e); } skipped.push(name); continue; }
+            let busy: Vec<Clip> = self.clips.iter().filter(|c| c.track == id && c.start < last - EPS && c.start + c.length > to + EPS).cloned().collect();
+            if !busy.is_empty() {
+                if a.replace != Some(true) { return Err(format!("\"{name}\" already has clips in bars {}-{} ({}). Pass replace=true to replace what is there, or copy somewhere else.", self.at(to), self.at(last) - 1.0, busy.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "))); }
+                self.clips.retain(|c| !busy.iter().any(|b| b.id == c.id));
+                // Keep whatever sticks out on either side.
+                for c in busy {
+                    if c.start < to - EPS { self.clips.push(c.part(c.start, to, c.id.clone())); }
+                    if c.start + c.length > last + EPS { let id = if c.start < to - EPS { self.id("c") } else { c.id.clone() }; self.clips.push(c.part(last, c.start + c.length, id)); }
+                }
+            }
+            for k in 0..times {
+                let shift = to + len * k as f64 - from;
+                for c in &source {
+                    let whole = c.start >= from - EPS && c.start + c.length <= end + EPS;
+                    let nid = self.id("c");
+                    let mut n = if whole { Clip { id: nid, takes: vec![], take: 0, ..c.clone() } } else { c.part(c.start.max(from), (c.start + c.length).min(end), nid) };
+                    n.start = round(n.start + shift); n.by = by;
+                    if !drums && up != 0 { for x in &mut n.notes { x.p = u8::try_from(x.p as i32 + up).ok().filter(|p| *p < 128).ok_or(format!("Moving \"{name}\" by {up} takes some notes off the keyboard."))?; } }
+                    self.clips.push(n); copied += 1;
+                }
+                for c in &curves { let c = Curve { set: c.set, points: c.points.iter().map(|p| (round(p.0 + from + shift), p.1)).collect() }; add_curve(&mut self.tracks[i].curves, c); }
+            }
+        }
+        if copied == 0 { return Err(format!("There is nothing to copy in bars {}-{}.", a.from_bar, a.from_bar + a.bars - 1.0)); }
+        // Name the new part, in its new key, unless it already has a marker.
+        if !self.sections.iter().any(|s| s.start < last - EPS && s.start + s.length > to + EPS) {
+            let old = self.sections.iter().find(|s| (s.start - from).abs() < EPS).map(|s| s.name.clone());
+            let key = parse_key(self.key_at(from)).map(|k| k.up(up).name).filter(|k| *k != self.key).unwrap_or_default();
+            if let Some(name) = a.name.map(|n| cut(&n, 30)).or(old) { self.sections.push(Section { name, start: to, length: round(last - to), key }); self.sections.sort_by(|a, b| a.start.total_cmp(&b.start)); }
+        }
+        Ok(format!("Copied {copied} clip(s) to bars {}-{}{}.{}", self.at(to), self.at(last) - 1.0, if up != 0 { format!(", {up:+} semitones") } else { String::new() }, if skipped.is_empty() { String::new() } else { format!(" Left out, locked by the user: {}.", skipped.join(", ")) }).into())
     }
 
     pub fn import(&mut self, file: crate::midi::File) -> Res<Done> {
         let mut s = self.clone();
         if s.clips.is_empty() {
             set(&mut s.bpm, file.bpm, 30.0, 260.0);
+            s.tempo = file.tempo.iter().map(|t| TempoChange { at: round(t.0), bpm: t.1.clamp(30.0, 260.0), gradual: false }).collect();
             if let Some(t) = file.time_sig.filter(|t| (1..=16).contains(&t.0) && [2, 4, 8, 16].contains(&t.1)) { s.time_sig = t; }
         }
         let (bar, count) = (s.bar(), file.tracks.len());
@@ -511,7 +667,10 @@ impl Song {
         let (bar, mut o) = (self.bar(), String::new());
         let _ = writeln!(o, "\"{}\" | {} BPM | {}/{} ({bar} beats per bar) | key: {} | {} bars long", self.title, self.bpm, self.time_sig.0, self.time_sig.1, if self.key.is_empty() { "not set" } else { &self.key }, round(self.end() / bar));
         let _ = writeln!(o, "Loop: {}, bars {}-{}", if self.looping.on { "on" } else { "off" }, self.at(self.looping.start), self.at(self.looping.end) - 1.0);
-        if !self.sections.is_empty() { let _ = writeln!(o, "Sections: {}", self.sections.iter().map(|s| format!("{} (bar {}, {} bars)", s.name, self.at(s.start), round(s.length / bar))).collect::<Vec<_>>().join(", ")); }
+        if !self.sections.is_empty() { let _ = writeln!(o, "Sections: {}", self.sections.iter().map(|s| format!("{} (bar {}, {} bars)", s.name, self.at(s.start), round(s.length / bar)) + &if s.key.is_empty() { String::new() } else { format!(" in {}", s.key) }).collect::<Vec<_>>().join(", ")); }
+        if !self.tempo.is_empty() { let _ = writeln!(o, "Tempo changes: {}", self.tempo.iter().map(|t| format!("{} BPM {} bar {}", t.bpm, if t.gradual { "reached gradually by" } else { "from" }, self.at(t.at))).collect::<Vec<_>>().join(", ")); }
+        let lines = |curves: &[Curve]| curves.iter().map(|c| format!("  {} changes over time (bar value): {}\n", c.set.name(), c.points.iter().map(|p| format!("{} {}", self.at(p.0), round(p.1))).collect::<Vec<_>>().join("; "))).collect::<String>();
+        if !self.master.curves.is_empty() { let _ = write!(o, "Master\n{}", lines(&self.master.curves)); }
         if self.tracks.is_empty() { o.push_str("No tracks yet.\n"); }
         for t in &self.tracks {
             let drums = is_drums(&t.instrument);
@@ -522,6 +681,7 @@ impl Song {
             if t.comp.on { let _ = write!(o, ", comp {}dB {}:1", t.comp.threshold, t.comp.ratio); }
             for (on, label) in [(t.mute, "MUTED"), (t.solo, "SOLO"), (t.locked, "LOCKED by the user")] { if on { let _ = write!(o, ", {label}"); } }
             o.push('\n');
+            o.push_str(&lines(&t.curves));
             let mut clips: Vec<&Clip> = self.clips.iter().filter(|c| c.track == t.id).collect();
             clips.sort_by(|a, b| a.start.total_cmp(&b.start));
             for c in clips {
@@ -543,18 +703,21 @@ impl Song {
         // Played notes sit a hair early or late; name the beat they belong to.
         let place = |b: f64| { let b = if (b * 4.0 - (b * 4.0).round()).abs() < 0.2 { (b * 4.0).round() / 4.0 } else { b }; format!("bar {} beat {}", ((b + EPS) / bar).floor() + 1.0, ((b % bar + 1.0) * 100.0).round() / 100.0) };
         let tracks: Vec<(&Track, Vec<Note>)> = self.tracks.iter().filter(|t| !t.mute && !is_drums(&t.instrument)).map(|t| (t, self.track_notes(&t.id))).collect();
-        let (key, mut issues) = (parse_key(&self.key), vec![]);
+        let mut issues = vec![];
         for (t, notes) in &tracks {
             if notes.is_empty() { issues.push(format!("\"{}\" has no notes.", t.name)); continue; }
             let (lo, hi) = instrument(&t.instrument).map_or((0, 127), |i| i.range);
             let outside: Vec<_> = notes.iter().filter(|n| n.p < lo || n.p > hi).collect();
             if let Some(f) = outside.first() { issues.push(format!("\"{}\": {} note(s) outside the instrument's natural range {}-{}, first at {}.", t.name, outside.len(), pitch_name(lo), pitch_name(hi), place(f.s))); }
-            if let Some(k) = &key {
+            // Each section is judged by its own key.
+            let mut keys: Vec<(&str, Vec<&Note>)> = vec![];
+            for n in notes { let k = self.key_at(n.s); match keys.iter_mut().find(|x| x.0 == k) { Some(x) => x.1.push(n), None => keys.push((k, vec![n])) } }
+            for (k, notes) in keys {
+                let Some(k) = parse_key(k) else { continue };
                 let off: Vec<_> = notes.iter().filter(|n| !k.contains(n.p)).collect();
-                if let Some(f) = off.first() {
-                    let mut names: Vec<_> = off.iter().map(|n| pitch_name(n.p)).collect(); names.sort(); names.dedup(); names.truncate(6);
-                    issues.push(format!("\"{}\": {} of {} notes outside {} ({}), first at {}. Fine if intended.", t.name, off.len(), notes.len(), k.name, names.join(", "), place(f.s)));
-                }
+                let Some(f) = off.first() else { continue };
+                let mut names: Vec<_> = off.iter().map(|n| pitch_name(n.p)).collect(); names.sort(); names.dedup(); names.truncate(6);
+                issues.push(format!("\"{}\": {} of {} notes outside {} ({}), first at {}. Fine if intended.", t.name, off.len(), notes.len(), k.name, names.join(", "), place(f.s)));
             }
             let muddy: Vec<_> = notes.windows(2).filter(|w| w[0].p < 48 && (w[1].s - w[0].s).abs() < 0.01 && w[1].p > w[0].p && w[1].p - w[0].p < 5).collect();
             if let Some(f) = muddy.first() { issues.push(format!("\"{}\": {} tight interval(s) in the low register, which sound muddy, first at {}.", t.name, muddy.len(), place(f[0].s))); }

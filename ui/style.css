@@ -49,6 +49,9 @@ main { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 .marks { position: relative; flex: none; }
 .marks canvas { position: absolute; inset: 0; }
 .section { position: absolute; top: 2px; height: 17px; padding: 0 6px; font-size: 11.5px; line-height: 16px; background: var(--soft); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; white-space: nowrap; text-align: left; }
+.tempo { position: absolute; top: 21px; margin-left: 20px; font-size: 11px; font-weight: 600; padding: 0 4px; background: var(--soft); border-radius: 3px; }
+.line { position: absolute; top: 0; z-index: 2; pointer-events: none; overflow: visible; } .line polyline { fill: none; stroke-linejoin: round; } .line .halo { stroke: #fffc; stroke-width: 4; } .line .ink { stroke: var(--ink); stroke-width: 1.5; }
+.change { display: grid; grid-template-columns: 1fr auto; gap: 0 14px; align-items: center; margin-bottom: 10px; font-size: 13px; max-width: 280px; } .change span { color: var(--dim); grid-row: 2; } .change button { grid-area: 1 / 2 / 3 / 3; padding: 2px 9px; }
 .brace { position: absolute; bottom: 0; height: 7px; background: #a9aec7; border-radius: 3px; cursor: grab; } .brace.on { background: var(--night); }
 .brace::before, .brace::after { content: ""; position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; } .brace::after { right: 0; }
 .track { height: 68px; border-bottom: 1px solid var(--soft); }
@@ -89,7 +92,7 @@ main { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 #pitches { position: sticky; left: 0; z-index: 3; width: 74px; float: left; background: var(--raised); border-right: 1px solid var(--line); }
 #pitches div { height: 16px; font-size: 11px; line-height: 15px; padding-left: 7px; border-bottom: 1px solid var(--soft); color: var(--dim); cursor: pointer; } #pitches .b { background: var(--ink); color: #c9cce0; } #pitches div.hit { background: var(--moon); color: var(--ink); }
 #cells { position: absolute; left: 74px; top: 0; }
-.note { position: absolute; height: 15px; border-radius: 3px; background: var(--c); border: 1px solid color-mix(in srgb, var(--c) 65%, #000); cursor: grab; } .note.pick { background: var(--ink); } .note::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: ew-resize; }
+.note { position: absolute; height: 15px; font-size: 11px; line-height: 12px; padding-left: 3px; color: #fff; overflow: hidden; white-space: nowrap; border-radius: 3px; background: var(--c); border: 1px solid color-mix(in srgb, var(--c) 65%, #000); cursor: grab; } .note.pick { background: var(--ink); } .note::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: ew-resize; }
 #band { position: absolute; border: 1px solid var(--night); background: #262a4d22; pointer-events: none; }
 #cursor { position: absolute; top: 0; bottom: 0; border-left: 2px solid var(--night); pointer-events: none; z-index: 2; }
 #vels { position: absolute; left: 74px; right: 0; bottom: 0; height: 58px; overflow: hidden; border-top: 1px solid var(--line); background: var(--raised); } #vels i { position: absolute; bottom: 0; width: 7px; background: var(--c); border-radius: 2px 2px 0 0; cursor: ns-resize; } #vels i.pick { background: var(--ink); }

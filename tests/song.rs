@@ -72,3 +72,63 @@ fn track(i: &str) -> (&'static str, Value) { ("add_track", json!({ "instrument":
     assert_eq!(with("0 2 G5"), "No problems found.");
     assert!(s.describe(None).unwrap().contains("0 4 C4,E4,G4 88"));
 }
+
+#[test] fn a_batch_is_all_or_nothing() {
+    let steps = json!([{ "tool": "add_track", "args": { "instrument": "bass", "name": "Bass" } }, { "tool": "write_clip", "args": { "track": "Bass", "name": "Line", "start_bar": 1, "bars": 1, "notes": "0 1 A1 95" } }, { "tool": "update_clip", "args": { "clip": "line", "total_bars": 4 } }]);
+    let s = run(&new(), &[("batch", json!({ "steps": steps }))]);
+    assert_eq!((s.tracks.len(), s.clips[0].length), (1, 16.0));
+    let e = err(&s, "batch", json!({ "steps": [{ "tool": "set_song", "args": { "bpm": 70 } }, { "tool": "delete_clip", "args": { "clip": "c99" } }] }), By::Ai);
+    assert!(e.contains("Step 2 (delete_clip)") && e.contains("Nothing was changed"), "{e}");
+    assert!(err(&s, "batch", json!({ "steps": [{ "tool": "batch", "args": {} }] }), By::Ai).contains("cannot be part"));
+}
+#[test] fn copying_a_section_moves_everything_and_changes_key() {
+    let s = run(&new(), &[("set_song", json!({ "key": "A minor" })), track("lead"), track("kitrock"), track("pad"),
+        ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 2, "notes": "0 4 A4; 4 4 C5" })), ("write_clip", json!({ "track": "t2", "start_bar": 1, "bars": 1, "repeat": 4, "drums": { "kick": "x" } })),
+        ("write_clip", json!({ "track": "t3", "start_bar": 1, "bars": 8, "notes": "0 16 A3; 16 16 E4" })), ("automate", json!({ "track": "t1", "setting": "volume", "points": "1 -12; 3 0" })),
+        ("set_sections", json!({ "sections": [{ "name": "Chorus", "start_bar": 1, "bars": 2 }] }))]);
+    // The pad fills the target, so nothing is overwritten without being asked.
+    assert!(err(&s, "copy_section", json!({ "from_bar": 1, "bars": 2, "to_bar": 7, "transpose": 3 }), By::Ai).contains("replace=true"));
+    let c = run(&s, &[("copy_section", json!({ "from_bar": 1, "bars": 2, "to_bar": 7, "transpose": 3, "replace": true }))]);
+    let at = |id: &str, from: f64| c.track_notes(id).into_iter().filter(|n| n.s >= from).map(|n| (n.p, n.s, n.d)).collect::<Vec<_>>();
+    assert_eq!(at("t1", 1.0), [(72, 4.0, 4.0), (72, 24.0, 4.0), (75, 28.0, 4.0)]);
+    assert!(at("t2", 24.0).iter().all(|n| n.0 == 36) && at("t2", 24.0).len() == 32);
+    // What was there before bar 7 is kept, cut where the copy begins.
+    assert_eq!(at("t3", 0.0), [(57, 0.0, 16.0), (64, 16.0, 8.0), (60, 24.0, 8.0)]);
+    assert_eq!(c.tracks[0].curves[1].points, [(24.0, -12.0), (32.0, 0.0)]);
+    assert_eq!((c.sections[1].name.as_str(), c.sections[1].start, c.sections[1].key.as_str()), ("Chorus", 24.0, "C minor"));
+    // Each section is judged by its own key: D# is right in C minor and wrong in A minor.
+    assert!(!c.check().contains("outside"), "{}", c.check());
+    assert!(run(&c, &[("set_sections", json!({ "sections": [] }))]).check().contains("outside A minor"));
+    assert!(err(&s, "copy_section", json!({ "from_bar": 1, "bars": 4, "to_bar": 2 }), By::Ai).contains("land on"));
+    let twice = run(&s, &[("copy_section", json!({ "from_bar": 1, "bars": 2, "to_bar": 9, "times": 2, "tracks": ["t1"] }))]);
+    assert_eq!(twice.track_notes("t1").len(), 6);
+}
+#[test] fn bends_and_lines_are_written_as_text() {
+    let n = parse_notes("0 2 A4 100 in-2 out-5 vib40; 2 1 C5 vib0; 3 1 D5 90").unwrap();
+    assert_eq!(n[0].x, Some(Bend { from: -2.0, to: -5.0, vib: Some(40.0) }));
+    assert_eq!((n[1].v, n[1].x.unwrap().vib, n[2].x), (88, Some(0.0), None));
+    assert_eq!(parse_notes(&notes_to_text(&n, false)).unwrap(), n);
+    assert!(parse_notes("0 1 A4 90 up3").is_err());
+    let s = run(&new(), &[track("pad"), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 4, "notes": "0 16 A3" }))]);
+    let line = |p: &str| json!({ "track": "t1", "setting": "high_cut", "points": p });
+    let a = run(&s, &[("automate", line("1 400; 3 6400")), ("automate", line("3 6400; 5 400"))]);
+    assert_eq!(a.tracks[0].curves.len(), 2, "lines that only touch both stay");
+    assert!((a.tracks[0].curves[0].at(4.0).unwrap() - 1600.0).abs() < 1.0, "filters move in octaves");
+    assert_eq!(run(&a, &[("automate", line("2 500; 4 600"))]).tracks[0].curves.len(), 1);
+    assert!(run(&a, &[("automate", line(""))]).tracks[0].curves.is_empty());
+    assert!(err(&s, "automate", line("1 5"), By::Ai).contains("two points") && err(&s, "automate", line("1 5; 2 900"), By::Ai).contains("range"));
+    assert!(a.describe(None).unwrap().contains("high_cut changes over time (bar value): 1 400; 3 6400"));
+    // Songs saved before any of this existed still open.
+    let mut old = serde_json::to_value(&s).unwrap(); old.as_object_mut().unwrap().remove("tempo");
+    assert!(serde_json::from_value::<Song>(old).is_ok());
+}
+#[test] fn tempo_changes_survive_midi() {
+    let s = run(&new(), &[("set_song", json!({ "bpm": 120 })), track("trumpet"), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 4, "notes": "0 4 A4 90 in-2; 12 2 C5" })),
+        ("set_tempo", json!({ "changes": [{ "bar": 2, "bpm": 60 }, { "bar": 3, "bpm": 120, "gradual": true }] }))]);
+    let t = s.tempo();
+    assert_eq!((t.bpm(0.0), t.bpm(3.9), t.bpm(4.0), t.bpm(6.0), t.bpm(9.0)), (120.0, 120.0, 60.0, 90.0, 120.0));
+    assert!((t.seconds(0.0, 4.0) - 2.0).abs() < 1e-9 && (t.seconds(4.0, 8.0) - 4.0 * 2f64.ln()).abs() < 1e-9);
+    let mut back = new(); back.import(midi::parse(&midi::write(&s, None)).unwrap()).unwrap();
+    assert!((back.tempo().seconds(0.0, 16.0) - t.seconds(0.0, 16.0)).abs() < 0.1, "{:?}", back.tempo);
+    assert_eq!(back.tracks[0].instrument, "trumpet");
+}

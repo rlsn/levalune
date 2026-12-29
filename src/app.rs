@@ -68,7 +68,7 @@ pub fn takes(events: &[Played], cycle: Option<f64>, bar: f64, grid: f64, end: f6
         if o.2 < -0.35 || at <= 0.0 { return; }
         let from = o.2.max(0.0);
         let s = if grid > 0.0 { (from / grid).round() * grid } else { from };
-        notes.push(Note { p: o.0, v: o.1, s, d: (at - from).max(0.05) });
+        notes.push(Note { p: o.0, v: o.1, s, d: (at - from).max(0.05), x: None });
     };
     for e in events {
         if let Some(i) = open.iter().position(|o| o.0 == e.p) { let o = open.remove(i); close(o, e.beat); }
@@ -273,10 +273,10 @@ impl App {
 
     pub fn stop(&self) {
         // Everything already played counts, including keys still in the queue.
-        let end = { let i = self.inner(); i.rec.as_ref().map(|r| (self.shared.position() - r.start, i.song.bpm)) };
+        let recording = self.recording();
         self.shared.send(Msg::Metronome(false));
         self.shared.send(Msg::Stop);
-        if end.is_some() { for _ in 0..40 { if !self.shared.recording.load(Relaxed) { break; } std::thread::sleep(Duration::from_millis(3)); } }
+        if recording { for _ in 0..40 { if !self.shared.recording.load(Relaxed) { break; } std::thread::sleep(Duration::from_millis(3)); } }
         let mut i = self.inner();
         self.shared.send(Msg::Seek(i.cue));
         i.was_playing = false;
@@ -306,7 +306,7 @@ impl App {
         let levels: Vec<Value> = i.song.tracks.iter().filter_map(|t| { let s = i.slots.slot(&t.id)?; Some(json!([t.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) }).collect();
         let master = [r3(self.shared.level(MAX_TRACKS)), r3(f32::from_bits(self.shared.squeeze[MAX_TRACKS].load(Relaxed)))];
         if !playing && !was && master[0] == 0.0 && fresh.is_empty() && levels.iter().all(|l| l[1] == 0.0) { return; }
-        self.tell(json!({ "t": "pos", "pos": self.shared.position(), "playing": playing, "recording": i.rec.is_some(), "counting": self.shared.counting.load(Relaxed), "levels": levels, "master": master, "fresh": fresh }));
+        self.tell(json!({ "t": "pos", "pos": self.shared.position(), "bpm": i.song.tempo().bpm(self.shared.position()), "playing": playing, "recording": i.rec.is_some(), "counting": self.shared.counting.load(Relaxed), "levels": levels, "master": master, "fresh": fresh }));
     }
 
     // ---- Working with agents

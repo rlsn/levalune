@@ -20,6 +20,13 @@ pub fn parse_pitch(text: &str) -> Option<u8> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Key { pub root: u8, pub minor: bool, pub name: String }
 impl Key {
+    pub fn up(&self, semitones: i32) -> Key {
+        if semitones % 12 == 0 { return self.clone(); }
+        let root = (self.root as i32 + semitones).rem_euclid(12) as u8;
+        // The spelling with fewer sharps or flats.
+        let flat = if self.minor { ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"] } else { ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"] };
+        Key { root, minor: self.minor, name: format!("{} {}", flat[root as usize], if self.minor { "minor" } else { "major" }) }
+    }
     pub fn contains(&self, p: u8) -> bool {
         let s: &[u8] = if self.minor { &[0, 2, 3, 5, 7, 8, 10] } else { &[0, 2, 4, 5, 7, 9, 11] };
         s.contains(&((p + 12 - self.root) % 12))

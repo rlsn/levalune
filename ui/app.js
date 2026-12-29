@@ -101,12 +101,13 @@ function timeline() {
   const x = cv.getContext('2d'); x.scale(dpr, dpr); x.font = '12px "Segoe UI"'; x.fillStyle = '#5d617c'; x.strokeStyle = '#b9bdcf';
   const every = [1, 2, 4, 8, 16, 32].find((n) => n * bar() * ppb > 44) || 64;
   for (let i = 0; i * bar() * ppb < cw; i++) { const px = Math.round(i * bar() * ppb) + 0.5; if (i % every === 0) x.fillText(i + 1, px + 4, 34); x.beginPath(); x.moveTo(px, i % every ? 38 : 24); x.lineTo(px, 46); x.stroke(); }
-  marks.append(cv, ...song.sections.map((s) => el('button', { className: 'section', textContent: s.name, title: `Loop ${s.name}`, style: { left: `${s.start * ppb}px`, width: `${s.length * ppb - 2}px` }, onpointerdown: (e) => e.stopPropagation(), onclick: () => cmd('set_loop', { on: true, start: s.start, end: s.start + s.length }) })));
+  marks.append(cv, ...song.sections.map((s) => el('button', { className: 'section', textContent: s.name, title: `Loop ${s.name}${s.key ? ` (${s.key})` : ''}`, style: { left: `${s.start * ppb}px`, width: `${s.length * ppb - 2}px` }, onpointerdown: (e) => e.stopPropagation(), onclick: () => cmd('set_loop', { on: true, start: s.start, end: s.start + s.length }) })));
+  marks.append(...(song.tempo || []).map((t) => el('span', { className: 'tempo', textContent: `${t.gradual ? '→ ' : ''}${Math.round(t.bpm)}`, title: t.gradual ? `Reaches ${t.bpm} BPM here` : `${t.bpm} BPM from here`, style: { left: `${t.at * ppb}px` } })));
   const L = song.loop;
   marks.append(el('div', { className: `brace${L.on ? ' on' : ''}`, title: 'Drag to move, or drag the ends', style: { left: `${L.start * ppb}px`, width: `${(L.end - L.start) * ppb}px` }, onpointerdown: braceDown }));
   const rows = song.tracks.map((t) => {
     const lane = el('div', { className: 'lane', style: { width: `${width}px` }, ondblclick: (e) => { if (e.target === e.currentTarget) blank(t, e); }, onpointerdown: (e) => { if (e.target === e.currentTarget) { choose(t.id); pickClip(null); } } });
-    gridlines(lane, ppb); lane.append(...song.clips.filter((c) => c.track === t.id).map((c) => drawClip(c)));
+    gridlines(lane, ppb); lane.append(...song.clips.filter((c) => c.track === t.id).map((c) => drawClip(c)), ...(t.curves || []).map(drawLine));
     return el('div', { className: `track${track === t.id ? ' sel' : ''}`, 'data-id': t.id, style: { '--c': t.color } }, header(t), lane);
   });
   const addRow = el('div', { className: 'add' }, el('div', { className: 'head' }, el('button', { textContent: 'Add instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id }).then((d) => d && choose(d.id))) })));
@@ -114,6 +115,15 @@ function timeline() {
     el('div', { className: 'ruler' }, el('div', { className: 'corner' }, el('button', { className: track === 'master' ? 'on' : '', textContent: 'Mix', title: 'EQ and compression for the whole song', onclick: () => { track = 'master'; tab = 'sound'; render(); } }), el('span', {}, el('button', { textContent: '−', title: 'Zoom out', onclick: () => zoom(1 / 1.4) }), ' ', el('button', { textContent: '+', title: 'Zoom in', onclick: () => zoom(1.4) }))), marks),
     ...rows, addRow, el('div', { id: 'head' }));
   playhead(); land.clear(); if (live.recording) ghost();
+}
+// Settings that change over time show as a line across the track.
+const KNOBS = { volume: ['Volume', -36, 6], pan: ['Left / right', 1, -1], reverb: ['Reverb', 0, 1], delay: ['Echo', 0, 1], low_cut: ['Low cut', 20, 2000], high_cut: ['High cut', 200, 20000] };
+function drawLine(c) {
+  const [name, lo, hi] = KNOBS[c.set], f = c.set.endsWith('cut') ? Math.log2 : (x) => x, a = c.points[0][0], w = Math.max(2, (c.points.at(-1)[0] - a) * ppb), NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg'), at = c.points.map(([b, v]) => `${(b - a) * ppb},${58 - clamp((f(v) - f(lo)) / (f(hi) - f(lo)), 0, 1) * 48}`).join(' ');
+  svg.setAttribute('class', 'line'); svg.style.left = `${a * ppb}px`; svg.setAttribute('width', w); svg.setAttribute('height', 68); svg.setAttribute('aria-label', `${name} changes`);
+  for (const k of ['halo', 'ink']) { const p = document.createElementNS(NS, 'polyline'); p.setAttribute('points', at); p.setAttribute('class', k); svg.append(p); }
+  return svg;
 }
 function header(t) {
   const group = `vol-${t.id}-${Date.now()}`;
@@ -156,7 +166,7 @@ function ghost() {
 let recStart = 0;
 
 // ---- Playhead, moon and meters
-const nowPos = () => live.playing && !live.counting ? live.pos + Math.min(0.1, (performance.now() - stampAt) / 1000) * song.bpm / 60 : live.pos;
+const nowPos = () => live.playing && !live.counting ? live.pos + Math.min(0.1, (performance.now() - stampAt) / 1000) * (live.bpm || song.bpm) / 60 : live.pos;
 function phase(k) {
   const r = 24, lit = clamp(k, 0.001, 0.999), rx = r * Math.abs(1 - 2 * lit);
   $('phase').setAttribute('d', `M0 ${-r}A${r} ${r} 0 0 1 0 ${r}A${rx} ${r} 0 0 ${lit < 0.5 ? 0 : 1} 0 ${-r}Z`);
@@ -272,7 +282,7 @@ function roll(c) {
   if (!drums) for (const [i, p] of rows.entries()) if (NAMES[p % 12].length > 1) cells.append(el('div', { style: { position: 'absolute', left: 0, right: 0, top: `${i * ROW}px`, height: `${ROW}px`, background: '#262a4d0e', 'pointer-events': 'none' } }));
   const vels = el('div', { id: 'vels', style: { '--c': t.color } }), inner = el('div', { style: { position: 'absolute', inset: 0 } }); vels.append(inner);
   const nodes = c.notes.map((n, i) => {
-    const d = el('div', { className: `note${picked.has(i) ? ' pick' : ''}`, title: `${drums ? S.drums.find((d) => d.p === n.p)?.name || n.p : pname(n.p)}, velocity ${n.v}`, style: { left: `${n.s * rppb}px`, top: `${at.get(n.p) * ROW}px`, width: `${Math.max(5, n.d * rppb - 1)}px`, opacity: 0.55 + n.v / 282 }, onpointerdown: (e) => noteDown(e, c, i, nodes, rows, at), oncontextmenu: (e) => { e.preventDefault(); saveNotes(c, c.notes.filter((_, k) => k !== i && !(picked.has(i) && picked.has(k)))); } });
+    const d = el('div', { className: `note${picked.has(i) ? ' pick' : ''}`, title: `${drums ? S.drums.find((d) => d.p === n.p)?.name || n.p : pname(n.p)}, velocity ${n.v}${n.x?.in ? `, slides in from ${n.x.in} semitones` : ''}${n.x?.out ? `, ends ${n.x.out} semitones away` : ''}${n.x?.vib ? ', vibrato' : ''}`, textContent: n.x ? `${n.x.in ? (n.x.in < 0 ? '↗' : '↘') : ''}${n.x.vib ? '~' : ''}${n.x.out ? (n.x.out < 0 ? '↘' : '↗') : ''}` : '', style: { left: `${n.s * rppb}px`, top: `${at.get(n.p) * ROW}px`, width: `${Math.max(5, n.d * rppb - 1)}px`, opacity: 0.55 + n.v / 282 }, onpointerdown: (e) => noteDown(e, c, i, nodes, rows, at), oncontextmenu: (e) => { e.preventDefault(); saveNotes(c, c.notes.filter((_, k) => k !== i && !(picked.has(i) && picked.has(k)))); } });
     inner.append(el('i', { className: picked.has(i) ? 'pick' : '', title: `Velocity ${n.v}`, style: { left: `${n.s * rppb}px`, height: `${n.v / 127 * 54}px` }, onpointerdown: (e) => velDown(e, c, i) }));
     return d;
   });
@@ -335,6 +345,11 @@ function desk(t) {
     // Cuts move in octaves, the way ears hear them.
     knob('Low cut', Math.log2(20), Math.log2(2000), 0.05, Math.log2(eq.lowCut), (x) => x < 4.35 ? 'Off' : hz(2 ** x), (x) => sEq('lowCut')(x < 4.35 ? 20 : Math.round(2 ** x)), Math.log2(20)), knob('High cut', Math.log2(200), Math.log2(20000), 0.05, Math.log2(eq.highCut), (x) => x > 14.25 ? 'Off' : hz(2 ** x), (x) => sEq('highCut')(x > 14.25 ? 20000 : Math.round(2 ** x)), Math.log2(20000))));
   parts.push(el('section', {}, el('h2', {}, 'Compression', sw(comp.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), comp: { on: !comp.on } }))), el('div', { className: 'gr', title: 'How much it is turning down right now' }, el('i', { id: 'gr' })), knob('Starts at', -60, 0, 0.5, comp.threshold, dB, sC('threshold'), -20), knob('Amount', 1, 20, 0.1, comp.ratio, (x) => `${(+x).toFixed(1)}:1`, sC('ratio'), 3), knob('Attack', 0.001, 0.2, 0.001, comp.attack, ms, sC('attack'), 0.01), knob('Release', 0.02, 1, 0.01, comp.release, ms, sC('release'), 0.15), knob('Make up', 0, 18, 0.5, comp.makeup, dB, sC('makeup'), 0)));
+  const moving = [...new Set((target.curves || []).map((c) => c.set))], at = (b) => +(b / bar() + 1).toFixed(2);
+  const row = (name, where, remove) => el('div', { className: 'change' }, el('b', { textContent: name }), el('span', { textContent: where }), el('button', { textContent: 'Remove', onclick: remove }));
+  const rows = moving.map((k) => row(KNOBS[k][0], target.curves.filter((c) => c.set === k).map((c) => `bars ${at(c.points[0][0])} to ${at(c.points.at(-1)[0])}`).join(', '), () => cmd('automate', { track: t ? t.id : 'master', setting: k, points: '' })));
+  if (!t && song.tempo?.length) rows.push(row('Tempo', song.tempo.map((c) => `${c.bpm} at bar ${at(c.at)}`).join(', '), () => cmd('set_tempo', { changes: [] })));
+  if (rows.length) parts.push(el('section', {}, el('h2', { textContent: 'Changes during the song' }), ...rows));
   $('pane').replaceChildren(el('div', { className: 'desk' }, ...parts)); draw();
 }
 

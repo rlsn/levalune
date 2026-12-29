@@ -52,6 +52,8 @@ What agents get:
 | `src/song.rs` | The song and every command that can change it. The window and agents use the same ones |
 | `src/engine.rs` | Sequencer, mixer and recorder on the audio thread |
 | `src/synth.rs`, `src/bank.rs` | The instruments, all synthesised, no sample files |
+| `src/change.rs` | Tempo changes, and settings that move during the song |
+| `src/listen.rs` | Loudness, sharpness and covered parts, measured for agents |
 | `src/fx.rs` | EQ, compressor, reverb, delay, limiter |
 | `src/audio.rs` | Low-latency Windows sound output |
 | `src/tools.rs`, `src/guide.md` | Everything an agent can do, and advice on doing it well |
