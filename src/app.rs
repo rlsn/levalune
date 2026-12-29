@@ -61,7 +61,9 @@ struct Selection { track: Option<String>, clip: Option<String>, clips: Vec<Strin
 struct Inner { song: Song, file: String, undo: Vec<Step>, redo: Vec<Step>, slots: Slots, armed: Option<String>, settings: Settings, rec: Option<Recording>, cue: f64, dirty: bool, was_playing: bool,
     selected: Selection, take: Option<String>, news: News,
     /// The version last saved or opened, and whether the undo history has changed since it was last written.
-    version: Option<String>, past: bool }
+    version: Option<String>, past: bool,
+    /// Whether the window was last told that Luna is playing, and recording.
+    told: (bool, bool) }
 
 /// Who changed what lately, so an agent can be told what happened behind its back. The user is "".
 #[derive(Default)]
@@ -131,7 +133,7 @@ impl App {
         let settings: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = Arc::new(App {
             shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
-            inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: Selection::default(), take: None, news: News::default(), version: None, past: false }), dir,
+            inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: Selection::default(), take: None, news: News::default(), version: None, past: false, told: (false, false) }), dir,
         });
         if let Some(id) = &settings.last { let _ = app.open(id, ""); }
         app
@@ -373,11 +375,14 @@ impl App {
         }
         let playing = self.shared.playing.load(Relaxed);
         if i.was_playing && !playing && i.rec.is_none() { self.shared.send(Msg::Seek(i.cue)); } // reached the end by itself
-        let was = std::mem::replace(&mut i.was_playing, playing);
+        i.was_playing = playing;
         if self.clients.load(Relaxed) == 0 { return; }
         let levels: Vec<Value> = i.song.tracks.iter().filter_map(|t| { let s = i.slots.slot(&t.id)?; Some(json!([t.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) }).collect();
         let master = [r3(self.shared.level(MAX_TRACKS)), r3(f32::from_bits(self.shared.squeeze[MAX_TRACKS].load(Relaxed)))];
-        if !playing && !was && master[0] == 0.0 && fresh.is_empty() && voice.is_null() && levels.iter().all(|l| l[1] == 0.0) { return; }
+        // Silence needs no updates, except to say that something has just started or stopped.
+        let now = (playing, i.rec.is_some());
+        let news = std::mem::replace(&mut i.told, now) != now;
+        if !news && !playing && master[0] == 0.0 && fresh.is_empty() && voice.is_null() && levels.iter().all(|l| l[1] == 0.0) { return; }
         self.tell(json!({ "t": "pos", "pos": self.shared.position(), "bpm": i.song.tempo().bpm(self.shared.position()), "playing": playing, "recording": i.rec.is_some(), "counting": self.shared.counting.load(Relaxed), "levels": levels, "master": master, "fresh": fresh, "voice": voice }));
     }
 

@@ -268,3 +268,25 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// Stopping in silence must still reach the window, or it goes on showing a recording that is over.
+#[test] fn the_window_hears_that_a_silent_recording_ended() {
+    use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+    let (a, dir) = app("silent-stop");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
+    c("add_track", json!({ "instrument": "piano" })); c("settings", json!({ "metronome": false, "hum_song": true, "count_in": 0 }));
+    a.run(false);
+    a.clients.store(1, Relaxed);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut rx = a.tx.subscribe();
+    let mut last = || { let mut l = None; while let Ok(m) = rx.try_recv() { let v: Value = serde_json::from_str(&m).unwrap(); if v["t"] == "pos" { l = Some((v["recording"] == true, v["playing"] == true)); } } l };
+    for hum in [true, false] {
+        if hum { a.hum(None, Arc::default(), None).unwrap(); } else { c("record", json!({})); }
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(last(), Some((true, true)), "hum {hum}");
+        c("stop", json!({}));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(last(), Some((false, false)), "hum {hum}");
+        assert_eq!(last(), None, "and then it goes quiet");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
