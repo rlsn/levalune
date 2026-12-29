@@ -106,3 +106,22 @@ fn check(name: &str, want: &[(u8, f64, f64)], got: &[Hummed]) {
     println!("{secs:.2} s of sound in {real:.2} s, heard {n:?}");
     assert!(n.len() == 1 && n[0].p == 69 && secs > real - 0.4);
 }
+/// Late singers are put back on the beat; the ones on time, and off-beat tunes, stay where they belong.
+#[test] fn late_humming_moves_back_onto_the_beat() {
+    let tunes: [(&str, &[f64]); 4] = [("plain", &[0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 7.0, 8.0]), ("eighths", &[0.0, 1.0, 1.5, 2.0, 3.0, 3.5, 4.0, 5.0, 6.0, 6.5, 7.0]), ("off-beat", &[0.5, 1.5, 2.0, 2.5, 3.5, 4.5, 5.0, 5.5, 7.5]), ("dotted", &[0.0, 0.75, 1.0, 2.0, 2.75, 3.0, 4.0, 5.0, 5.75, 6.0])];
+    let mut seed = 9u32;
+    let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed as f64 / u32::MAX as f64 * 2.0 - 1.0 };
+    let snap = |x: f64| (x / 0.25).round() * 0.25;
+    for ms in [0.0, 30.0, 60.0, 90.0, 120.0] { for bpm in [80.0, 110.0, 158.0] {
+        let (mut before, mut after, mut all) = (0, 0, 0);
+        for _ in 0..40 { for (_, t) in &tunes {
+            let beat = 60.0 / bpm;
+            let sung: Vec<f64> = t.iter().map(|b| b + (ms / 1000.0 + rnd() * 0.02) / beat).collect();
+            let late = lag(&sung, beat);
+            for (s, b) in sung.iter().zip(t.iter()) { all += 1; before += (snap(*s) == *b) as i32; after += (snap(s - late) == *b) as i32; }
+        } }
+        println!("{ms:3} ms late at {bpm} BPM: right place {:3.0}% before, {:3.0}% after", before as f64 / all as f64 * 100.0, after as f64 / all as f64 * 100.0);
+        assert!(after >= before && after as f64 / all as f64 > 0.93, "{ms} ms late at {bpm} BPM");
+    } }
+    assert_eq!((lag(&[], 0.5), lag(&[1.0], 0.0)), (0.0, 0.0));
+}

@@ -251,3 +251,16 @@ pub fn beat(marks: &[(Instant, f64)], at: Instant) -> Option<f64> {
     let span = secs(a.0, b.0);
     (span > 0.0).then(|| a.1 + (b.1 - a.1) * secs(a.0, at) / span)
 }
+
+/// How late a whole tune is, in beats. Microphones take a moment, and people start a little after the click they hear.
+/// It looks for the one shift that puts most notes on the beat, then on half beats, then on quarters of a beat.
+pub fn lag(starts: &[f64], secs_per_beat: f64) -> f64 {
+    if starts.is_empty() || !(secs_per_beat > 0.0) { return 0.0; }
+    let miss = |late: f64| {
+        let off = |x: f64, step: f64| { let r = x.rem_euclid(step); r.min(step - r) };
+        let fit: f64 = starts.iter().map(|s| { let x = s - late; off(x, 1.0).min(off(x, 0.5) + 0.06).min(off(x, 0.25) + 0.14).min(0.2) }).sum::<f64>() / starts.len() as f64;
+        // With little to go on, assume the usual delay.
+        fit + (late * secs_per_beat - 0.05).abs() * 0.25
+    };
+    (0..=30).map(|i| i as f64 * 0.005 / secs_per_beat).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(0.0)
+}

@@ -38,12 +38,16 @@ struct Recording { track: String, start: f64, cycle: Option<f64>, events: Vec<Pl
 /// A microphone listening to a hummed tune. Its sound is never written anywhere, only the notes found in it.
 struct Humming { mic: Option<audio::Mic>, ear: Arc<Mutex<Ear>>, marks: Vec<(Instant, f64)>, last: Option<u8> }
 impl Humming {
-    fn notes(self, key: Option<theory::Key>) -> Vec<Played> {
+    fn notes(self, key: Option<theory::Key>, bpm: f64) -> Vec<Played> {
         drop(self.mic);
         let ear = self.ear.lock().unwrap_or_else(|e| e.into_inner());
         let Some(began) = ear.began else { return vec![] };
         let at = |secs: f64| hum::beat(&self.marks, began + Duration::from_secs_f64(secs.max(0.0)));
-        hum::transcribe(&ear.sound, ear.rate, key.as_ref()).iter().filter_map(|n| Some([Played { on: true, p: n.p, v: n.v, beat: at(n.start)? }, Played { on: false, p: n.p, v: 0, beat: at(n.end)? }])).flatten().collect()
+        let mut out: Vec<Played> = hum::transcribe(&ear.sound, ear.rate, key.as_ref()).iter().filter_map(|n| Some([Played { on: true, p: n.p, v: n.v, beat: at(n.start)? }, Played { on: false, p: n.p, v: 0, beat: at(n.end)? }])).flatten().collect();
+        // The whole tune moves together, so its own rhythm stays as it was sung.
+        let late = hum::lag(&out.iter().filter(|e| e.on).map(|e| e.beat).collect::<Vec<_>>(), 60.0 / bpm);
+        for e in &mut out { e.beat -= late; }
+        out
     }
 }
 /// Sung notes run into each other more than they mean to: close small gaps, end on the grid, one note at a time.
@@ -340,10 +344,10 @@ impl App {
         let hummed = r.hum.is_some();
         if let Some(mut h) = r.hum.take() {
             while let Some(m) = self.shared.marks.pop() { h.marks.push(m); }
-            let (key, lost) = (theory::parse_key(&i.song.key), h.mic.as_ref().is_some_and(|m| m.lost.load(Relaxed)));
+            let (key, bpm, lost) = (theory::parse_key(&i.song.key), i.song.tempo().bpm(r.start), h.mic.as_ref().is_some_and(|m| m.lost.load(Relaxed)));
             // Finding the notes can take a moment, and the rest of Luna should not wait for it.
             drop(i);
-            r.events = h.notes(key);
+            r.events = h.notes(key, bpm);
             i = self.inner();
             if lost { self.tell(json!({ "t": "note", "text": "The microphone was disconnected, so only what came before it was kept." })); }
         }
