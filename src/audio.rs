@@ -278,3 +278,18 @@ pub fn open_best<R: Render>(device: Option<String>, share: bool, make: impl Fn()
     }
     Err(last)
 }
+
+/// Runs the engine in real time without a sound device, for testing.
+pub fn open_silent(mut render: impl Render) -> Stream {
+    let (stats, stop) = (Arc::new(Stats::default()), Arc::new(AtomicBool::new(false)));
+    let (s, q) = (stats.clone(), stop.clone());
+    let thread = std::thread::spawn(move || {
+        render.start(48000, &s);
+        let (mut buf, began, mut done) = ([0f32; 480], std::time::Instant::now(), 0u64);
+        while !q.load(Relaxed) {
+            while (done as f64) < began.elapsed().as_secs_f64() * 48000.0 { buf.fill(0.0); render.render(&mut buf); done += 240; s.callbacks.fetch_add(1, Relaxed); }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    Stream { info: StreamInfo { device: "Silent".into(), mode: Mode::Shared, sample_rate: 48000, period: 240 }, stats, stop, thread: Some(thread) }
+}

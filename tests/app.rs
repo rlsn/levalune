@@ -51,3 +51,59 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     let list = mcp::answer(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), "g").unwrap();
     assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "write_clip" && t["inputSchema"]["required"][0] == "track"));
 }
+
+#[test] fn the_recording_instrument_cannot_change_mid_take() {
+    let (a, dir) = app("arm");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
+    c("add_track", json!({ "instrument": "pad" })); c("add_track", json!({ "instrument": "piano" }));
+    assert_eq!(a.state()["armed"], "t1");
+    c("record", json!({ "track": "t2" })); c("arm", json!({ "track": "t1" }));
+    assert_eq!(a.state()["armed"], "t2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A stand-in for the Claude API: answers with a tool call, then with words, and keeps what it was sent.
+#[tokio::test(flavor = "multi_thread")] async fn the_composer_runs_tools_and_remembers_the_conversation() {
+    use axum::{Json, Router, extract::State, http::header::CONTENT_TYPE, routing::post};
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sse = |v: Vec<Value>| v.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>();
+    let start = |n: usize| json!({ "type": "message_start", "message": { "id": format!("msg_{n}"), "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } });
+    let end = |r: &str| [json!({ "type": "message_delta", "delta": { "stop_reason": r, "stop_sequence": null }, "usage": { "output_tokens": 9 } }), json!({ "type": "message_stop" })];
+    let tool = |i: usize, name: &str, input: Value| vec![json!({ "type": "content_block_start", "index": i, "content_block": { "type": "tool_use", "id": format!("toolu_{i}"), "name": name, "input": {} } }), json!({ "type": "content_block_delta", "index": i, "delta": { "type": "input_json_delta", "partial_json": input.to_string() } }), json!({ "type": "content_block_stop", "index": i })];
+    let mut first = vec![start(1)];
+    first.extend(tool(0, "add_track", json!({ "instrument": "bass", "name": "Bass" })));
+    first.extend(tool(1, "write_clip", json!({ "track": "Bass", "start_bar": 1, "bars": 1, "notes": "0 1 A1 95" })));
+    first.extend(tool(2, "write_clip", json!({ "track": "Bass", "start_bar": 1 })));
+    first.extend(end("tool_use"));
+    let mut second = vec![start(2), json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }), json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Added a bass." } }), json!({ "type": "content_block_stop", "index": 0 })];
+    second.extend(end("end_turn"));
+    let bodies = Arc::new([sse(first), sse(second)]);
+    let s = seen.clone();
+    let api = Router::new().route("/v1/messages", post(move |State(()): State<()>, Json(b): Json<Value>| { let (s, bodies) = (s.clone(), bodies.clone()); async move { let mut s = s.lock().unwrap(); s.push(b); ([(CONTENT_TYPE, "text/event-stream")], bodies[(s.len() - 1).min(1)].clone()) } })).with_state(());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    unsafe { std::env::set_var("ANTHROPIC_BASE_URL", format!("http://{}", l.local_addr().unwrap())); std::env::set_var("ANTHROPIC_API_KEY", "test-key"); }
+    tokio::spawn(async move { axum::serve(l, api).await });
+    let (a, dir) = app("ai");
+    let mut rx = a.tx.subscribe();
+    let ask = |t: &str| a.ai.ask(&a, t.into(), "The song is stopped.".into()).unwrap();
+    ask("add a bass");
+    let mut said = String::new();
+    let mut wait = async |said: &mut String| loop {
+        let m: Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv()).await.expect("the composer never finished").unwrap()).unwrap();
+        if m["t"] == "ai" { match m["k"].as_str().unwrap() { "text" => said.push_str(m["text"].as_str().unwrap()), "done" => break, "error" => panic!("{m}"), _ => {} } }
+    };
+    wait(&mut said).await;
+    assert_eq!(said, "Added a bass.");
+    assert_eq!((a.song().tracks.len(), a.song().clips.len(), a.song().clips[0].by), (1, 1, By::Ai));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    ask("thanks"); wait(&mut said).await;
+    let seen = seen.lock().unwrap();
+    let results = seen[1]["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(results.iter().map(|r| r["is_error"] == true).collect::<Vec<_>>(), [false, false, true], "{results:?}");
+    assert_eq!(seen[2]["messages"].as_array().unwrap().len(), 5);
+    assert_eq!(seen[2]["messages"].as_array().unwrap()[..3], seen[1]["messages"].as_array().unwrap()[..3], "history must only grow");
+    assert_eq!((seen[0]["model"].as_str(), seen[0]["output_config"]["effort"].as_str(), seen[0]["fallbacks"].as_str()), (Some("claude-opus-5-6"), Some("medium"), Some("default")));
+    assert!(seen[0]["tools"].as_array().unwrap().len() > 10);
+    std::fs::remove_dir_all(dir).unwrap();
+}

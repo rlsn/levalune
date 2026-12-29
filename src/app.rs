@@ -89,7 +89,7 @@ impl App {
     pub fn run(self: &Arc<Self>, sound: bool) {
         let app = self.clone();
         std::thread::spawn(move || {
-            if sound { app.open_audio(); }
+            if sound { app.open_audio(); } else { *app.stream.lock().unwrap() = Some(audio::open_silent(Engine::new(app.shared.clone()))); let mut i = app.inner(); app.plan(&mut i); }
             let (mut saved, mut checked) = (Instant::now(), Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(33));
@@ -125,7 +125,7 @@ impl App {
     fn plan(&self, i: &mut Inner) {
         let p = i.slots.plan(&i.song);
         self.shared.send(Msg::Plan(Box::new(p)));
-        if i.armed.as_ref().is_some_and(|a| i.slots.slot(a).is_none()) { i.armed = None; }
+        if i.armed.as_ref().is_none_or(|a| i.slots.slot(a).is_none()) { i.armed = i.song.tracks.first().map(|t| t.id.clone()); }
         self.shared.send(Msg::Live(i.armed.as_ref().and_then(|a| i.slots.slot(a))));
     }
     fn song_message(&self, i: &Inner, by: Option<By>, id: Option<&str>) -> Value {
@@ -191,6 +191,7 @@ impl App {
             "record" => self.record(a["track"].as_str(), a["count_in"].as_u64()),
             "arm" => {
                 let mut i = self.inner();
+                if i.rec.is_some() { return ok("Recording."); } // the instrument stays put until the take is done
                 let id = a["track"].as_str().filter(|t| i.song.tracks.iter().any(|x| x.id == *t)).map(str::to_string);
                 if i.armed != id { i.armed = id; self.shared.send(Msg::Live(i.armed.as_ref().and_then(|t| i.slots.slot(t)))); self.tell(json!({ "t": "armed", "armed": i.armed })); }
                 ok("Ready.")
@@ -208,7 +209,7 @@ impl App {
                     self.tell(json!({ "t": "settings", "settings": i.settings }));
                     reopen
                 };
-                if reopen { self.open_audio(); }
+                if reopen && self.stream.lock().unwrap().as_ref().is_none_or(|s| s.info.device != "Silent") { self.open_audio(); }
                 ok("Saved.")
             }
             "new_song" => { self.stop(); self.save(); self.load(Song::default(), stamp()); ok("Started a new song.") }

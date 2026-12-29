@@ -35,9 +35,17 @@ Finish with one to three short sentences in plain words: what you made and, when
 #[derive(Default)]
 pub struct Ai { history: Mutex<Vec<BetaMessageParam>>, job: Mutex<Option<tokio::task::AbortHandle>>, turn: Mutex<u64> }
 
-fn client() -> Result<Client, String> {
-    ClientBuilder::from_env().build().map_err(|_| "Connect Claude first: put a line ANTHROPIC_API_KEY=your-key in a file named .env in Luna's folder, then restart Luna. You can also skip this and ask Claude Code to work on the open song.".to_string())
+/// Whether there is a key, or a sign-in made with `ant auth login`.
+fn connected() -> bool {
+    let set = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let dir = |k, rest: &str| std::env::var_os(k).is_some_and(|d| std::path::Path::new(&d).join(rest).is_dir());
+    set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN") || set("ANTHROPIC_PROFILE") || dir("USERPROFILE", ".config/anthropic") || dir("APPDATA", "Anthropic")
 }
+fn client() -> Result<Client, String> {
+    if !connected() { return Err(CONNECT.into()); }
+    ClientBuilder::from_env().build().map_err(|_| CONNECT.to_string())
+}
+const CONNECT: &str = "Connect Claude first: put a line ANTHROPIC_API_KEY=your-key in a file named .env in Luna's folder, then restart Luna. You can also skip this and ask Claude Code to work on the open song.";
 
 impl Ai {
     pub fn status(&self) -> Value { json!({ "ready": client().is_ok(), "busy": self.busy() }) }
