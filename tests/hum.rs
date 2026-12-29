@@ -1,4 +1,4 @@
-use luna::{audio, hum::*, theory::parse_key};
+use levalune::{audio, hum::*, theory::parse_key};
 use std::time::{Duration, Instant};
 
 const SR: f64 = 48000.0;
@@ -54,7 +54,7 @@ fn check(name: &str, want: &[(u8, f64, f64)], got: &[Hummed]) {
 #[test] fn most_shaky_singers_are_understood() {
     let t = tune();
     let singers: Vec<Singer> = (0..60).map(|i| Singer { seed: 1000 + i * 77, off: (i % 10) as f64 * 0.1 - 0.45, vib: (i % 4) as f64 * 0.12, scoop: (i % 3) as f64, noise: 0.002, wander: 1.0, click: if i % 2 == 0 { 0.02 } else { 0.0 }, low: i % 5 < 2 }).collect();
-    let bad = luna::listen::each(&singers, |s| {
+    let bad = levalune::listen::each(&singers, |s| {
         let got = hear(&sing(&t, s), None);
         // A whole tune hummed high or low is still the same tune, so compare the steps.
         let steps = |v: Vec<u8>| v.windows(2).map(|w| w[1] as i32 - w[0] as i32).collect::<Vec<_>>();
@@ -112,7 +112,7 @@ fn check(name: &str, want: &[(u8, f64, f64)], got: &[Hummed]) {
     let mut seed = 9u32;
     let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed as f64 / u32::MAX as f64 * 2.0 - 1.0 };
     let snap = |x: f64| (x / 0.25).round() * 0.25;
-    for ms in [0.0, 30.0, 60.0, 90.0, 120.0, 180.0, 240.0, 320.0] { // the last three are Bluetooth
+    for ms in [-45.0, -20.0, 0.0, 30.0, 60.0, 90.0, 120.0, 180.0, 240.0, 320.0] { // first two early, last three Bluetooth
        for bpm in [80.0, 110.0, 158.0] {
         let (mut before, mut after, mut all) = (0, 0, 0);
         for _ in 0..40 { for (_, t) in &tunes {
@@ -122,10 +122,10 @@ fn check(name: &str, want: &[(u8, f64, f64)], got: &[Hummed]) {
             for (s, b) in sung.iter().zip(t.iter()) { all += 1; before += (snap(*s) == *b) as i32; after += (snap(s - late) == *b) as i32; }
         } }
         // The same with headphones that already admitted to 155 ms: what is left is small.
-        if ms < 125.0 { let t = tunes[1].1; let sung: Vec<f64> = t.iter().map(|b| b + ms / 1000.0 / (60.0 / bpm)).collect(); let late = lag(&sung, 60.0 / bpm, Some(0.155)); assert!(sung.iter().zip(t).all(|(s, b)| snap(s - late) == *b), "{ms} ms left at {bpm} BPM"); }
+        if (0.0..125.0).contains(&ms) { let t = tunes[1].1; let sung: Vec<f64> = t.iter().map(|b| b + ms / 1000.0 / (60.0 / bpm)).collect(); let late = lag(&sung, 60.0 / bpm, Some(0.155)); assert!(sung.iter().zip(t).all(|(s, b)| snap(s - late) == *b), "{ms} ms left at {bpm} BPM"); }
         println!("{ms:3} ms late at {bpm} BPM: right place {:3.0}% before, {:3.0}% after", before as f64 / all as f64 * 100.0, after as f64 / all as f64 * 100.0);
-        // Wireless delay can pass half a beat, and then a tune that is mostly off the beat reads both ways.
-        assert!(after >= before && after as f64 / all as f64 > if ms > 125.0 { 0.7 } else { 0.93 }, "{ms} ms late at {bpm} BPM");
+        // Wireless delay can pass half a beat, and at speed so can an early start; then a tune that is mostly off the beat reads both ways.
+        assert!((after >= before || ms < 0.0) && after as f64 / all as f64 > if (0.0..125.0).contains(&ms) { 0.93 } else { 0.7 }, "{ms} ms late at {bpm} BPM");
     } }
     assert_eq!((lag(&[], 0.5, None), lag(&[1.0], 0.0, Some(0.1))), (0.0, 0.0));
 }

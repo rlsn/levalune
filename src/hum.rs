@@ -263,7 +263,9 @@ pub fn lag(starts: &[f64], secs_per_beat: f64, wireless: Option<f64>) -> f64 {
         let off = |x: f64, step: f64| { let r = x.rem_euclid(step); r.min(step - r) };
         let fit: f64 = starts.iter().map(|s| { let x = s - late; off(x, 1.0).min(off(x, 0.5) + 0.06).min(off(x, 0.25) + 0.14).min(0.2) }).sum::<f64>() / starts.len() as f64;
         // With little to go on, assume the usual delay.
-        fit + (late * secs_per_beat - usual).abs() * trust
+        let secs = late * secs_per_beat;
+        fit + (secs - usual).abs() * trust + (-secs).max(0.0) * 0.5
     };
-    (0..=(most / 0.005) as i32).map(|i| i as f64 * 0.005 / secs_per_beat).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(0.0)
+    // Eager singers come in a little early, which is rarer. Without that choice they would be moved half a beat instead.
+    (-16..=(most / 0.005) as i32).map(|i| i as f64 * 0.005 / secs_per_beat).min_by(|a, b| miss(*a).total_cmp(&miss(*b))).unwrap_or(0.0)
 }
