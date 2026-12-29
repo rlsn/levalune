@@ -714,7 +714,7 @@ impl Song {
             for n in notes { let k = self.key_at(n.s); match keys.iter_mut().find(|x| x.0 == k) { Some(x) => x.1.push(n), None => keys.push((k, vec![n])) } }
             for (k, notes) in keys {
                 let Some(k) = parse_key(k) else { continue };
-                let off: Vec<_> = notes.iter().filter(|n| !k.contains(n.p)).collect();
+                let off: Vec<_> = notes.iter().filter(|n| !k.contains(n.p) && !(k.minor && (n.p + 13 - k.root) % 12 == 0)).collect(); // minor keys borrow the raised seventh all the time
                 let Some(f) = off.first() else { continue };
                 let mut names: Vec<_> = off.iter().map(|n| pitch_name(n.p)).collect(); names.sort(); names.dedup(); names.truncate(6);
                 issues.push(format!("\"{}\": {} of {} notes outside {} ({}), first at {}. Fine if intended.", t.name, off.len(), notes.len(), k.name, names.join(", "), place(f.s)));
