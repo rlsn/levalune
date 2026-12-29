@@ -50,7 +50,7 @@ Name: "{autodesktop}\Levalune"; Filename: "{app}\levalune-app.exe"; Tasks: deskt
 Filename: "{app}\levalune-app.exe"; Description: "Open Levalune"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: files; Name: "{app}\levalune.old.exe"
+Type: files; Name: "{app}\levalune.old*.exe"
 
 [Messages]
 ConfirmUninstall=Remove %1 from this PC?%n%nYour songs stay where they are, in Documents\Levalune.
@@ -67,16 +67,22 @@ begin
 end;
 
 { An agent may be connected through levalune.exe. Windows lets a running program be renamed but not replaced. }
-procedure StepAside(Target: String);
+procedure StepAside(Source, Target: String);
+var I: Integer; T: String;
 begin
-  DeleteFile(Target);
-  RenameFile(ExpandConstant('{app}\levalune.exe'), Target);
+  if not FileExists(Source) then exit;
+  for I := 0 to 9 do begin
+    T := Target + IntToStr(I) + '.exe';
+    { This fails while an agent still runs a copy that stepped aside before, so try the next name. }
+    DeleteFile(T);
+    if not FileExists(T) and RenameFile(Source, T) then exit;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   CloseLevalune;
-  StepAside(ExpandConstant('{app}\levalune.old.exe'));
+  StepAside(ExpandConstant('{app}\levalune.exe'), ExpandConstant('{app}\levalune.old'));
   Result := '';
 end;
 
@@ -99,38 +105,28 @@ begin
     SuppressibleMsgBox('Levalune needs Microsoft WebView2 to show its window, and it could not be installed. Get it from https://developer.microsoft.com/microsoft-edge/webview2 and then open Levalune.', mbInformation, MB_OK, IDOK);
 end;
 
-function Without(Path, Dir: String): String;
-var Part: String; I: Integer;
-begin
-  Result := '';
-  while Path <> '' do begin
-    I := Pos(';', Path);
-    if I = 0 then I := Length(Path) + 1;
-    Part := Copy(Path, 1, I - 1);
-    Delete(Path, 1, I);
-    if (Part <> '') and (CompareText(RemoveBackslash(Part), Dir) <> 0) then begin
-      if Result <> '' then Result := Result + ';';
-      Result := Result + Part;
-    end;
-  end;
-end;
-
+{ Adds this folder to the end of the user's PATH, or takes it out and leaves the rest exactly as it was. }
 procedure SetOnPath(Wanted: Boolean);
-var Old, New, Dir: String;
+var Path, Dir: String; I: Integer;
 begin
   Dir := ExpandConstant('{app}');
-  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Old) then begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', Path) then begin
     { Never write over a PATH that is there but could not be read. }
     if RegValueExists(HKCU, 'Environment', 'Path') then exit;
-    Old := '';
+    Path := '';
   end;
-  if Wanted = (Pos(';' + Lowercase(Dir) + ';', ';' + Lowercase(Old) + ';') > 0) then exit;
-  New := Without(Old, Dir);
+  I := Pos(';' + Lowercase(Dir) + ';', ';' + Lowercase(Path) + ';');
+  if Wanted = (I > 0) then exit;
   if Wanted then begin
-    if New <> '' then New := New + ';';
-    New := New + Dir;
-  end;
-  if New <> Old then RegWriteExpandStringValue(HKCU, 'Environment', 'Path', New);
+    if Path = '' then Path := Dir
+    else if Path[Length(Path)] = ';' then Path := Path + Dir + ';'
+    else Path := Path + ';' + Dir;
+  end
+  else if I + Length(Dir) <= Length(Path) then Delete(Path, I, Length(Dir) + 1)
+  else if I > 1 then Delete(Path, I - 1, Length(Dir) + 1)
+  else Path := '';
+  { This keeps the kind of value that is already there. }
+  RegWriteStringValue(HKCU, 'Environment', 'Path', Path);
 end;
 
 procedure CurStepChanged(Step: TSetupStep);
@@ -142,10 +138,12 @@ begin
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
+var I: Integer;
 begin
   if Step = usUninstall then begin
     CloseLevalune;
-    StepAside(ExpandConstant('{%TEMP}\levalune-removed.exe'));
+    StepAside(ExpandConstant('{app}\levalune.exe'), ExpandConstant('{%TEMP}\levalune.removed'));
+    for I := 0 to 9 do StepAside(ExpandConstant('{app}\levalune.old') + IntToStr(I) + '.exe', ExpandConstant('{%TEMP}\levalune.removed'));
     SetOnPath(False);
   end;
 end;
