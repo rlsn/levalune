@@ -41,7 +41,7 @@ What agents get:
 
 - **Delay:** Luna takes sole control of the sound output to keep the delay between key and sound to a few milliseconds, so other apps go quiet while it is open. Settings can share the output instead, which adds about 35 ms. Run `cargo run --release --bin latency` to measure your PC. ASIO is not supported yet.
 - **Playing:** MIDI keyboards connect by themselves. Without one, turn on Computer keys at the bottom of the window: `A` to `K` play notes, `Z` and `X` change octave.
-- **Shortcuts:** `Space` plays, `R` records, `Q` toggles the loop.
+- **Shortcuts:** `Space` plays, `R` records, `Q` toggles the loop. `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste a block, or the selected notes in the note editor; paste lands where you last clicked. `Ctrl+D` duplicates.
 - **Ableton:** Export, MIDI, all tracks. Drag the file in and each part gets its own track. Ableton calls middle C "C3" where Luna says "C4"; the notes are the same.
 - **Your songs** save themselves in `songs/`, and exports go to `songs/exports/`. Git ignores both.
 

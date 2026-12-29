@@ -106,7 +106,7 @@ function timeline() {
   const L = song.loop;
   marks.append(el('div', { className: `brace${L.on ? ' on' : ''}`, title: 'Drag to move, or drag the ends', style: { left: `${L.start * ppb}px`, width: `${(L.end - L.start) * ppb}px` }, onpointerdown: braceDown }));
   const rows = song.tracks.map((t) => {
-    const lane = el('div', { className: 'lane', style: { width: `${width}px` }, ondblclick: (e) => { if (e.target === e.currentTarget) blank(t, e); }, onpointerdown: (e) => { if (e.target === e.currentTarget) { choose(t.id); pickClip(null); } } });
+    const lane = el('div', { className: 'lane', style: { width: `${width}px` }, ondblclick: (e) => { if (e.target === e.currentTarget) blank(t, e); }, onpointerdown: (e) => { if (e.target === e.currentTarget) { choose(t.id); pickClip(null); if (!e.button && !live.playing) seekTo(Math.floor(beatAt(e, e.currentTarget) / bar() + 0.02) * bar()); } } });
     gridlines(lane, ppb); lane.append(...song.clips.filter((c) => c.track === t.id).map((c) => drawClip(c)), ...(t.curves || []).map(drawLine));
     return el('div', { className: `track${track === t.id ? ' sel' : ''}`, 'data-id': t.id, style: { '--c': t.color } }, header(t), lane);
   });
@@ -239,7 +239,42 @@ function rulerDown(e) {
   if (e.button) return;
   const node = e.currentTarget, from = beatAt(e, node); let L = null;
   drag(e, (v) => { const a = snapTo(from, bar()), b = snapTo(beatAt(v, node), bar()); L = [Math.min(a, b), Math.max(a, b, Math.min(a, b) + bar())]; const br = node.querySelector('.brace'); br.style.left = `${L[0] * ppb}px`; br.style.width = `${(L[1] - L[0]) * ppb}px`; br.classList.add('on'); },
-    (v, moved) => { if (moved && L) cmd('set_loop', { on: true, start: L[0], end: L[1] }); else { const to = snapTo(from, step(v)); cmd('seek', { to }); if (!live.playing) { live.pos = to; playhead(); } } });
+    (v, moved) => { if (moved && L) cmd('set_loop', { on: true, start: L[0], end: L[1] }); else seekTo(snapTo(from, step(v))); });
+}
+function seekTo(to) { cmd('seek', { to }); if (!live.playing) { live.pos = to; playhead(); } }
+
+// ---- Copy and paste. Paste lands at the cursor; if that has not moved since, right after the last one, so pasting again builds a row.
+let board = null;
+function copyPicked(cut) {
+  const c = clip && C(clip); if (!c) return toast('Click a block first, then copy it.');
+  if (tab === 'notes' && picked.size) {
+    const notes = [...picked].map((i) => c.notes[i]), from = Math.floor(Math.min(...notes.map((n) => n.s)) + 0.02), end = Math.ceil(Math.max(...notes.map((n) => n.s + n.d)) - 0.02);
+    board = { notes: notes.map((n) => ({ ...n, s: n.s - from })), clip, next: Math.max(end, from + 1), length: Math.max(end - from, 1), cursor: live.pos };
+    if (cut) { const left = c.notes.filter((_, i) => !picked.has(i)); picked.clear(); saveNotes(c, left); }
+    toast(`${cut ? 'Cut' : 'Copied'} ${notes.length} note${notes.length === 1 ? '' : 's'}`);
+  } else {
+    board = { block: structuredClone(c), drums: inst(T(c.track).instrument).drums, next: c.start + (cut ? 0 : c.length), cursor: live.pos };
+    if (cut) cmd('delete_clip', { clip });
+    toast(`${cut ? 'Cut' : 'Copied'} ${c.name}`);
+  }
+}
+async function paste() {
+  if (!board) return toast('Nothing copied yet.');
+  const b = board, moved = !live.playing && Math.abs(live.pos - b.cursor) > 0.01;
+  if (b.notes) {
+    const c = clip && C(clip); if (tab !== 'notes' || !c) return toast('Open the block you want these notes in, then paste.');
+    if (inst(T(c.track).instrument).drums !== inst(T(C(b.clip)?.track)?.instrument || T(c.track).instrument).drums) return toast('Drum notes and pitched notes do not mix.');
+    let at = c.id === b.clip ? b.next : 0; if (moved && live.pos >= c.start && live.pos < c.start + c.length) at = (live.pos - c.start) % c.loopLen;
+    const add = b.notes.map((n) => ({ ...n, s: n.s + at })).filter((n) => n.s < c.loopLen - 1e-6);
+    if (!add.length) return toast('No room left in this block. Click earlier in the ruler, then paste.');
+    if (add.length < b.notes.length) toast(`Only ${add.length} of ${b.notes.length} notes fit before the end of this block.`);
+    Object.assign(b, { clip: c.id, next: at + b.length, cursor: live.pos }); picked = new Set(add.map((_, i) => c.notes.length + i));
+    return saveNotes(c, [...c.notes, ...add]);
+  }
+  const s = b.block, fits = (t) => t && inst(t.instrument).drums === b.drums, t = fits(T(track)) ? T(track) : T(s.track);
+  if (!fits(t)) return toast(`Select a ${b.drums ? 'drum' : 'pitched'} track to paste this on.`);
+  const at = moved ? live.pos : b.next; Object.assign(b, { next: at + s.length, cursor: live.pos });
+  await cmd('write_clip', { track: t.id, name: s.name, start: at, bars: s.loopLen / bar(), repeat: s.length / s.loopLen, notes: s.notes.filter((n) => n.s < s.loopLen - 1e-6) });
 }
 function braceDown(e) {
   e.stopPropagation();
@@ -367,7 +402,8 @@ addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { e.target.blur?.(); return; }
   if (typing(e) || !song) return;
   const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
-  if (mod) { const f = { z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: () => clip && cmd('duplicate_clip', { clip }), e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } } }[k]; if (f) { e.preventDefault(); if (!e.repeat || k === 'z' || k === 'y') f(); } return; }
+  if (mod && 'cx'.includes(k) && String(getSelection())) return; // text is selected: let the system copy that
+  if (mod) { const f = { c: () => copyPicked(false), x: () => copyPicked(true), v: paste, z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: () => clip && cmd('duplicate_clip', { clip }), e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } } }[k]; if (f) { e.preventDefault(); if (!e.repeat || 'zyv'.includes(k)) f(); } return; }
   if (e.repeat) { if (k === ' ' || KEYS.includes(k)) e.preventDefault(); return; }
   if (k === ' ') { e.preventDefault(); toggle(); } else if (k === 'r') record(); else if (k === 'q') cmd('set_loop', { on: !song.loop.on });
   else if (settings.keys && (k === 'z' || k === 'x')) { octave = clamp(octave + (k === 'x' ? 1 : -1), 1, 7); buildKeys(); showLive(); }
@@ -386,7 +422,7 @@ function showLive() {
 }
 // Playing on the computer keyboard is a fallback, so it stays out of sight, and its letters do nothing, until asked for.
 function showKeys() { $('keys').hidden = !settings.keys; $('piano').classList.toggle('on', settings.keys); $('piano').setAttribute('aria-pressed', settings.keys); if (!settings.keys) [...downNow.keys()].forEach(lift); if (song) showLive(); }
-function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `${a.device.replace(/ \(.*/, '')}, ${a.ms.toFixed(0)} ms delay` : 'Starting sound…'; }
+function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `Sound: ${a.device.replace(/ \(.*/, '')}, ${a.ms.toFixed(0)} ms` : 'Starting sound…'; $('status').title = a.device ? `Playing through ${a.device}, ${a.ms.toFixed(1)} ms from key to speaker. Click to change.` : 'Sound output'; }
 
 // ---- Menus
 function menu(anchor, ...kids) { const m = $('menu'); m.replaceChildren(...kids.flat()); m.showPopover(); const r = anchor.getBoundingClientRect(), b = m.getBoundingClientRect(); m.style.left = `${clamp(r.left, 8, innerWidth - b.width - 8)}px`; m.style.top = `${r.bottom + b.height + 8 > innerHeight ? Math.max(8, r.top - b.height - 4) : r.bottom + 4}px`; }
