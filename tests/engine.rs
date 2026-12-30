@@ -88,6 +88,11 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     assert_eq!(on.len(), 8);
     for (k, p) in on.iter().enumerate() { let ms = (p.beat - k as f64) * 250.0; assert!(ms.abs() < 6.0, "note {k} landed {ms:.1} ms off"); }
 }
+#[test] fn a_crawling_device_is_noticed() {
+    use levalune::audio::crawling;
+    assert!(crawling(1.0, 0.18, 0.01) && !crawling(1.0, 0.99, 0.3));
+    assert!(!crawling(1.0, 0.6, 0.98), "the song is too heavy, and the device is fine");
+}
 #[test] fn a_big_song_is_light_work() {
     let mut steps = vec![("set_song", json!({ "bpm": 120 }))];
     for i in 0..24 { steps.push(("add_track", json!({ "instrument": INSTRUMENTS[i % 11].id, "comp": { "on": true }, "eq": { "low": 3, "mid": -2, "high": 2 }, "delay": 0.1 }))); }

@@ -201,6 +201,10 @@ fn write(out: *mut u8, frames: &[f32], channels: usize, sample: Sample) {
     }
 }
 
+/// Whether a device took too little sound in the time that passed. When making the sound took most of that time,
+/// the song is too much for this PC, and opening the device again would only add silence.
+pub fn crawling(passed: f64, ran: f64, making: f64) -> bool { ran < passed * 0.8 && making < passed * 0.5 }
+
 fn run(open: &Open, render: &mut dyn Render, stats: &Arc<Stats>, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let mut task = 0;
@@ -224,6 +228,7 @@ fn run(open: &Open, render: &mut dyn Render, stats: &Arc<Stats>, stop: &AtomicBo
         };
         fill(target, &mut written)?;
         open.client.Start()?;
+        let mut watch = (std::time::Instant::now(), written, 0.0);
         while !stop.load(Relaxed) {
             if WaitForSingleObject(open.event, 500) != WAIT_OBJECT_0 { return Err(AUDCLNT_E_DEVICE_INVALIDATED.into()); }
             let began = std::time::Instant::now();
@@ -236,6 +241,12 @@ fn run(open: &Open, render: &mut dyn Render, stats: &Arc<Stats>, stop: &AtomicBo
             let load = (spent * open.rate as f64 / open.period as f64 * 1000.0) as u32;
             if warm { stats.peak_load.fetch_max(load, Relaxed); }
             if exclusive && warm && load > 1000 { stats.dropouts.fetch_add(1, Relaxed); }
+            // Some drivers start to crawl without saying so. Whoever watches `lost` opens the device again.
+            let passed = watch.0.elapsed().as_secs_f64();
+            if passed > 1.0 {
+                if warm && crawling(passed, (written - watch.1) as f64 / open.rate as f64, watch.2 + spent) { return Err(windows::core::Error::new(AUDCLNT_E_DEVICE_INVALIDATED, "the device fell behind")); }
+                watch = (std::time::Instant::now(), written, 0.0);
+            } else { watch.2 += spent; }
             let mut pos = 0u64;
             if open.clock.GetPosition(&mut pos, None).is_ok() {
                 let played = (pos as u128 * open.rate as u128 / open.clock_hz as u128) as u64;
@@ -275,9 +286,11 @@ pub fn open_best<R: Render>(device: Option<String>, share: bool, make: impl Fn()
         match open(device.clone(), mode, ms, make()) {
             Err(e) => last = e,
             Ok(s) => {
+                // A driver that has just failed at a shorter delay needs a moment to recover.
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 let before = s.stats.callbacks.load(Relaxed);
                 let t = std::time::Instant::now();
-                std::thread::sleep(std::time::Duration::from_millis(350));
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 let ran = (s.stats.callbacks.load(Relaxed) - before) as f64 * s.info.period as f64 / s.info.sample_rate as f64;
                 if mode == Mode::Shared || (ran > t.elapsed().as_secs_f64() * 0.9 && !s.stats.lost.load(Relaxed)) { return Ok(s); }
                 last = "The sound device could not keep up.".into();

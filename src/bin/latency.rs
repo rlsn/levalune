@@ -1,4 +1,4 @@
-//! Measures the playing delay on this PC. Plays silence.
+//! Measures the playing delay on this PC. Plays silence. Add part of a name to measure only that device.
 use levalune::audio::{self, Mode, Render};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -7,7 +7,8 @@ impl Render for Silence { fn start(&mut self, _: u32, _: &std::sync::Arc<audio::
 
 fn main() {
     let seconds = 3;
-    for d in audio::devices() {
+    let only = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+    for d in audio::devices().into_iter().filter(|d| d.name.to_lowercase().contains(&only)) {
         println!("\n{}{}", d.name, if d.default { "  (default)" } else { "" });
         for (label, mode, ms) in [("shared", Mode::Shared, 0.0), ("exclusive", Mode::Exclusive, 3.0), ("exclusive", Mode::Exclusive, 5.0), ("exclusive", Mode::Exclusive, 10.0)] {
             match audio::open(Some(d.id.clone()), mode, ms, Silence) {
