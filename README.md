@@ -66,7 +66,7 @@ target\release\levalune.exe
 
 A copy built this way keeps its songs in `songs/`, which Git ignores. Agents opened in this folder are connected already, through `.mcp.json` and `.codex/config.toml`; Codex reads the second only in folders you trust.
 
-`cargo test --release` runs the tests. `cargo run --release --bin latency` measures the delay on your PC. `levalune-app --headless` never opens a window and `--silent` never makes a sound. Pushing a tag such as `v0.1.0` builds the installer (`installer/levalune.iss`) and drafts a release.
+`cargo test --release` runs the tests. `cargo run --release --bin latency` measures the delay on your PC, and `latency beep` plays through each output in turn to show which one you can hear. `levalune-app --headless` never opens a window and `--silent` never makes a sound. Pushing a tag such as `v0.1.0` builds the installer (`installer/levalune.iss`) and drafts a release.
 
 ## How it fits together
 
