@@ -16,9 +16,9 @@ jobs:
             ~/.cargo/registry
             target/release
           key: windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
-      - run: cargo test --release --locked -- --skip a_big_song
-      - name: Check that a big song keeps up, with nothing else running
-        run: cargo test --release --locked --test engine a_big_song -- --nocapture
+      - run: cargo test --release --locked -- --skip a_big_song --skip recording_keeps
+      - name: Check speed and timing, with nothing else running
+        run: cargo test --release --locked --test engine -- --test-threads=1 --nocapture a_big_song recording_keeps
       - name: Build the installer and the zip
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | python -c "import json,sys; print(json.load(sys.stdin)['packages'][0]['version'])")
