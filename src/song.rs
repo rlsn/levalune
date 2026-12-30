@@ -850,7 +850,7 @@ impl Song {
             clips.sort_by(|a, b| a.start.total_cmp(&b.start));
             for c in clips {
                 let reps = round(c.length / c.loop_len);
-                let key = (!drums && c.by == By::User).then(|| detect_key(c.notes.iter().map(|n| (n.p, n.d)))).flatten();
+                let key = (!drums && c.by == By::User).then(|| { let mut o: Vec<_> = c.notes.iter().collect(); o.sort_by(|a, b| a.s.total_cmp(&b.s).then(b.p.cmp(&a.p))); detect_key(o.iter().map(|n| (n.p, n.d))) }).flatten();
                 let _ = writeln!(o, "  Clip {} \"{}\" bar {}, {} bars{}, by {}{}", c.id, c.name, self.at(c.start), round(c.loop_len / bar), if reps != 1.0 { format!(" x{reps}") } else { String::new() },
                     if c.by == By::Ai { "an agent" } else { "the user" }, key.map_or(String::new(), |k| format!(", sounds like {}", k.name)));
                 let text = notes_to_text(&c.notes, drums);

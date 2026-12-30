@@ -190,3 +190,28 @@ fn track(i: &str) -> (&'static str, Value) { ("add_track", json!({ "instrument":
         ("copy_section", json!({ "from_bar": 1, "bars": 4, "to_bar": 5, "transpose": 2 }))]);
     assert_eq!(s.sections.iter().map(|x| (x.name.as_str(), x.start, x.length, x.key.as_str())).collect::<Vec<_>>(), [("Verse", 0.0, 8.0, ""), ("Chorus", 8.0, 8.0, ""), ("Verse", 16.0, 8.0, "B minor"), ("Chorus", 24.0, 8.0, "B minor")]);
 }
+/// Tunes whose key nobody argues about, in every transposition.
+#[test] fn well_known_tunes_are_heard_in_their_key() {
+    let tunes: [(&str, &str, &[(u8, f64)]); 9] = [
+        ("five fingers, up and down", "C major", &[(60, 1.0), (62, 1.0), (64, 1.0), (65, 1.0), (67, 1.0), (65, 1.0), (64, 1.0), (62, 1.0), (60, 1.0), (62, 1.0), (64, 1.0), (65, 1.0), (67, 1.0), (65, 1.0), (64, 1.0), (62, 1.0), (60, 1.0)]),
+        ("the same in minor", "C minor", &[(60, 1.0), (62, 1.0), (63, 1.0), (65, 1.0), (67, 1.0), (65, 1.0), (63, 1.0), (62, 1.0), (60, 1.0), (62, 1.0), (63, 1.0), (65, 1.0), (67, 1.0), (65, 1.0), (63, 1.0), (62, 1.0), (60, 1.0)]),
+        ("Twinkle Twinkle", "C major", &[(60, 1.0), (60, 1.0), (67, 1.0), (67, 1.0), (69, 1.0), (69, 1.0), (67, 2.0), (65, 1.0), (65, 1.0), (64, 1.0), (64, 1.0), (62, 1.0), (62, 1.0), (60, 2.0)]),
+        ("Ode to Joy", "C major", &[(64, 1.0), (64, 1.0), (65, 1.0), (67, 1.0), (67, 1.0), (65, 1.0), (64, 1.0), (62, 1.0), (60, 1.0), (60, 1.0), (62, 1.0), (64, 1.0), (62, 1.5), (60, 0.5), (60, 2.0)]),
+        ("Frere Jacques", "C major", &[(60, 1.0), (62, 1.0), (64, 1.0), (60, 1.0), (60, 1.0), (62, 1.0), (64, 1.0), (60, 1.0), (64, 1.0), (65, 1.0), (67, 2.0), (64, 1.0), (65, 1.0), (67, 2.0)]),
+        ("Greensleeves", "A minor", &[(57, 1.0), (60, 2.0), (62, 1.0), (64, 1.5), (65, 0.5), (64, 1.0), (62, 2.0), (59, 1.0), (55, 1.5), (57, 0.5), (59, 1.0), (60, 2.0), (57, 1.0), (57, 1.5), (56, 0.5), (57, 1.0), (59, 2.0), (56, 1.0), (52, 2.0)]),
+        ("C G Am F", "C major", &[(67, 4.0), (64, 4.0), (60, 4.0), (62, 4.0), (59, 4.0), (55, 4.0), (64, 4.0), (60, 4.0), (57, 4.0), (60, 4.0), (57, 4.0), (53, 4.0)]),
+        ("Am Dm E Am", "A minor", &[(64, 4.0), (60, 4.0), (57, 4.0), (65, 4.0), (62, 4.0), (50, 4.0), (59, 4.0), (56, 4.0), (52, 4.0), (64, 4.0), (60, 4.0), (57, 4.0)]),
+        ("Dm Gm A Dm", "D minor", &[(65, 4.0), (57, 4.0), (62, 4.0), (62, 4.0), (58, 4.0), (55, 4.0), (64, 4.0), (61, 4.0), (57, 4.0), (65, 4.0), (57, 4.0), (62, 4.0)]),
+    ];
+    let mut wrong = vec![];
+    for (name, key, notes) in tunes { for up in 0..12u8 {
+        let k = detect_key(notes.iter().map(|n| (n.0 + up, n.1))).unwrap(); let want = parse_key(key).unwrap();
+        if (k.root, k.minor) != ((want.root + up) % 12, want.minor) { wrong.push(format!("{name} up {up}: {}", k.name)); }
+    } }
+    // A real beginner's take: up and down from C over and over, turning minor near the end. The notes in the middle sound most.
+    let take = |third: u8| [60, 62, third, 65, 67, 65, third, 62].map(|p| (p, 0.3));
+    let notes: Vec<(u8, f64)> = (0..6).flat_map(|_| take(64)).chain(take(63)).chain([(60, 0.3), (62, 0.3), (63, 0.4), (62, 0.2), (60, 0.3)]).collect();
+    let k = detect_key(notes.iter().copied()).unwrap();
+    if k.name != "C major" { wrong.push(format!("the take: {}", k.name)); }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

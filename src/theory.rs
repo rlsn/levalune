@@ -45,12 +45,15 @@ pub fn parse_key(text: &str) -> Option<Key> {
     Some(Key { root: root.rem_euclid(12) as u8, minor, name: format!("{name} {}", if minor { "minor" } else { "major" }) })
 }
 
-/// Krumhansl key finding: compare how long each pitch class sounds with each key's profile.
+/// What starting or ending on the home note is worth, next to a match of 1 for a perfect profile.
+const HOME: f64 = 0.08;
+/// Krumhansl key finding: compare how long each pitch class sounds with each key's profile. Tunes also tend to start
+/// from home and come to rest there, so give the notes in order, with the lowest of a closing chord last.
 pub fn detect_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<Key> {
     const MAJ: [f64; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
     const MIN: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
-    let (mut w, mut n) = ([0f64; 12], 0);
-    for (p, d) in notes { w[p as usize % 12] += d.min(4.0); n += 1; }
+    let (mut w, mut n, mut ends) = ([0f64; 12], 0, [0u8; 2]);
+    for (p, d) in notes { w[p as usize % 12] += d.min(4.0); if n == 0 { ends[0] = p % 12; } ends[1] = p % 12; n += 1; }
     if n < 4 { return None; }
     let mut best: Option<(f64, u8, bool)> = None;
     for root in 0..12u8 { for minor in [false, true] {
@@ -58,7 +61,7 @@ pub fn detect_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<Key> {
         let (ma, mb) = (w.iter().sum::<f64>() / 12.0, prof.iter().sum::<f64>() / 12.0);
         let (mut num, mut da, mut db) = (0.0, 0.0, 0.0);
         for i in 0..12 { let (x, y) = (w[(i + root as usize) % 12] - ma, prof[i] - mb); num += x * y; da += x * x; db += y * y; }
-        let c = if da > 0.0 { num / (da * db).sqrt() } else { 0.0 };
+        let c = if da > 0.0 { num / (da * db).sqrt() } else { 0.0 } + ends.iter().filter(|e| **e == root).count() as f64 * HOME;
         if best.is_none_or(|b| c > b.0) { best = Some((c, root, minor)); }
     } }
     best.map(|(_, root, minor)| Key { root, minor, name: format!("{} {}", NAMES[root as usize], if minor { "minor" } else { "major" }) })
