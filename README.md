@@ -54,6 +54,7 @@ What agents get:
 - **Groups:** `Ctrl`-click or `Shift`-click track names, then press Group or `Ctrl+G`. The group gets its own volume, EQ, compression, mute and solo, and folds away with the arrow. A track's sound panel moves it in or out.
 - **Sounds:** besides the built-in synths, Levalune plays the recorded instruments that come with Windows, and any SoundFont (`.sf2`) you drop on the window. If you publish music, check the licence of the sounds you used.
 - **Shortcuts:** `Space` plays, `R` records, `H` hums, `Q` toggles the loop. `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste blocks, marked bars, or the selected notes in the note editor; paste lands where you last clicked. `Ctrl+D` duplicates.
+- **WAV:** Export saves the mix as you hear it. Under *WAV with options* you can save the marked bars as a loop that repeats without a gap, with or without the intro before it; get a file for each track or group, all lined up; and choose the format and loudness. Agents can do all of this too.
 - **Ableton:** Export, MIDI, all tracks. Drag the file in and each part gets its own track. Ableton calls middle C "C3" where Levalune says "C4"; the notes are the same.
 - **Your songs** save themselves in `Documents\Levalune`, with exports, versions, sound packs and your saved instruments in folders beside them. Removing Levalune leaves them there.
 
@@ -77,6 +78,7 @@ A copy built this way keeps its songs in `songs/`, which Git ignores. Agents ope
 | `src/song.rs` | The song and every command that can change it. The window and agents use the same ones |
 | `src/engine.rs` | Sequencer, mixer and recorder on the audio thread |
 | `src/synth.rs`, `src/bank.rs` | The built-in instruments, all synthesised, and playback of recorded ones |
+| `src/export.rs` | WAV files: loops, separate parts, formats and loudness |
 | `src/recipe.rs`, `src/recipes.json` | Layered instruments: what they are made of, the built-in ones and the saved ones |
 | `src/fonts.rs` | Reads the Windows instruments and SoundFont files |
 | `src/hum.rs` | Turns humming into notes |

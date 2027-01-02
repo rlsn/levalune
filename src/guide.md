@@ -46,6 +46,11 @@ MIXING
 - measure_mix with by_section=true compares every section at once: a chorus is normally 1 to 3 LU louder than its verse, and a part that shines in one section may be buried in another.
 - measure_mix gives you numbers for what you cannot hear, and warns about sharp parts and parts lost behind others. If two parts crowd each other, cut one with EQ before turning the other up. A finished mix sits around -14 LUFS.
 
+EXPORTING
+- export what=wav is the mix. For a game, a video or a sampler ask what it needs, or look in its project: a loop or a whole song, layers, sample rate, loudness. range=loop or intro_and_loop uses the bars marked with set_loop.
+- Before exporting a loop, make the last bar lead back into the first: no ending, no long final chord, and the same energy on both sides. Notes that are held across the end of the loop are heard again at its start.
+- Layers that are faded in and out while playing, such as calm and battle music, are two groups exported as parts. The first must sound complete alone, so keep the melody and the bass in it.
+
 You cannot hear. After writing pitched parts, run check_song and fix what is not intentional.
 
 TALKING TO THE USER

@@ -1,7 +1,8 @@
 //! One running Levalune: the open song with its undo history, the engine, and everyone watching.
 use crate::agents::Agents;
 use crate::audio::{self, Stream};
-use crate::engine::{Engine, Msg, Played, Shared, Slots, bounce, wav};
+use crate::engine::{Engine, Msg, Played, Shared, Slots};
+use crate::export;
 use crate::song::{By, Done, Note, Res, Song};
 use crate::history::{self, write};
 use crate::hum::{self, Ear};
@@ -621,33 +622,54 @@ impl App {
         self.changed(&mut i, Some(by), None);
         Ok(done)
     }
-    /// `to` is a folder or a file name; without it the file goes beside the songs.
-    pub fn export(&self, what: &str, track: Option<&str>, to: Option<&Path>) -> Res<PathBuf> {
+    /// Writes files and says which. `o` holds the settings of the export tool; without `to`, a folder or a file name, they go beside the songs.
+    pub fn export(&self, o: &Value) -> Res<Exported> {
         let song = self.song();
         if song.clips.is_empty() { return Err("There is nothing to export yet.".into()); }
-        let mut name = song.title.clone();
         // One track, or a whole group.
-        let part = |t: &str| song.tracks.iter().find(|x| x.id == t || x.name.eq_ignore_ascii_case(t)).map(|x| (&x.id, &x.name)).or_else(|| song.groups.iter().find(|x| x.id == t || x.name.eq_ignore_ascii_case(t)).map(|x| (&x.id, &x.name)));
-        let track = track.map(|t| part(t).ok_or("That track doesn't exist.")).transpose()?;
-        if let Some(t) = track { name = format!("{name} - {}", t.1); }
-        let name: String = name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect();
-        let name = name.trim().trim_end_matches('.');
-        let (ext, data) = match what {
-            "midi" => ("mid", midi::write(&song, track.map(|t| t.0.as_str()))),
-            "wav" => ("wav", wav(&bounce(&match track { Some(t) => song.only(t.0), None => song.clone() }, 3.0))),
+        let one = o["track"].as_str().map(|t| export::find(&song, t).ok_or("That track doesn't exist.")).transpose()?;
+        let (ext, wav) = match o["what"].as_str().unwrap_or("") {
+            "midi" => {
+                if let Some(k) = ["range", "parts", "rate", "bits", "mono", "loudness"].iter().find(|k| !o[**k].is_null()) { return Err(format!("{k} is for wav. MIDI holds notes, and every track is separate in it anyway.")); }
+                ("mid", None)
+            }
+            "wav" => ("wav", Some(export::Wav::read(o)?)),
             _ => return Err("Export either midi or wav.".into()),
         };
-        let (dir, name) = match to {
+        let parts = match &wav { Some(w) if !w.parts.is_empty() => { if one.is_some() { return Err("Give either track, for one file with just that, or parts.".into()); } w.split(&song)? } _ => vec![] };
+        let safe = |n: &str| n.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect::<String>().trim().trim_end_matches('.').to_string();
+        let title = match &one { Some(t) => safe(&format!("{} - {}", song.title, t.1)), None => safe(&song.title) };
+        let (dir, name) = match o["to"].as_str().filter(|t| !t.is_empty()).map(Path::new) {
             Some(p) if !p.is_absolute() => return Err("Give the full path to export to.".into()),
             Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) && !p.is_dir() => (p.parent().unwrap_or(p).to_path_buf(), p.file_stem().unwrap_or_default().to_string_lossy().to_string()),
-            Some(p) => (p.to_path_buf(), name.to_string()),
-            None => (self.dir.join("exports"), name.to_string()),
+            Some(p) => (p.to_path_buf(), title),
+            None => (self.dir.join("exports"), title),
         };
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        // Never replace an earlier export.
-        let path = (1..).map(|n| dir.join(if n == 1 { format!("{name}.{ext}") } else { format!("{name} ({n}).{ext}") })).find(|p| !p.exists()).unwrap();
-        std::fs::write(&path, data).map_err(|e| format!("The file could not be written: {e}"))?;
-        Ok(path)
+        // Two parts of the same name get a number each.
+        let mut names: Vec<String> = vec![];
+        for p in &parts { let base = safe(&format!("{name} - {}", p.1)); let free = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !names.iter().any(|m| m.eq_ignore_ascii_case(n))).unwrap(); names.push(free); }
+        if names.is_empty() { names.push(name); }
+        // An earlier export stays, unless it is to be replaced. Files that belong together get the same number.
+        let paths = |n: usize| names.iter().map(|m| dir.join(if n == 1 { format!("{m}.{ext}") } else { format!("{m} ({n}).{ext}") })).collect::<Vec<_>>();
+        let files = if o["replace"] == true { paths(1) } else { (1..).map(paths).find(|all| all.iter().all(|p| !p.exists())).unwrap() };
+        let save = |i: usize, data: Vec<u8>| crate::history::write(&files[i], &data).map_err(|e| format!("The file could not be written: {e}"));
+        let made = match wav {
+            None => { save(0, midi::write(&song, one.as_ref().map(|t| t.0.as_str())))?; None }
+            Some(w) => { let plain = w == export::Wav::default(); let made = export::run(&match &one { Some(t) => song.only(&t.0), None => song }, &w, &parts, save)?; (!plain).then_some(made) }
+        };
+        Ok(Exported { files, made })
+    }
+}
+pub struct Exported { pub files: Vec<PathBuf>, pub made: Option<export::Made> }
+impl Exported {
+    pub fn text(&self) -> String {
+        let mut o = self.files.iter().map(|p| format!("Saved {}", p.display())).collect::<Vec<_>>().join("\n");
+        if let Some(m) = self.made {
+            o += &format!("\n{:.2} seconds{}, {:.1} LUFS, peak {:.1} dB{}.", m.secs, if self.files.len() > 1 { " each" } else { "" }, m.lufs, m.peak, if self.files.len() > 1 { " all together" } else { "" });
+            if let Some((a, b)) = m.looping { o += &if a == 0.0 { " The whole file repeats without a gap.".into() } else { format!(" Plays once from the start, then repeats from {a:.3} to {b:.3} seconds; the loop is marked in the file. It starts some bars after the loop in the song, so that echoes carry over the join.") }; }
+        }
+        o
     }
 }
 /// The author of a change: an agent's key, or "" for the user.

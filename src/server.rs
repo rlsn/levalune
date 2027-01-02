@@ -76,10 +76,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/import", post(|State(app): A, b: Bytes| async move { blocking(move || app.import(&b, By::User, None).map(|d| json!(d))).await }))
         .route("/api/export", post(|State(app): A, Json(b): Json<Value>| async move {
             blocking(move || {
-                let path = app.export(b["what"].as_str().unwrap_or(""), b["track"].as_str(), None)?;
+                let made = app.export(&b)?;
+                let path = &made.files[0];
                 #[cfg(windows)]
                 if b["reveal"] == true { use std::os::windows::process::CommandExt; let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn(); }
-                Ok(json!({ "path": path.display().to_string(), "name": path.file_name().map(|n| n.to_string_lossy()) }))
+                Ok(json!({ "path": path.display().to_string(), "name": path.file_name().map(|n| n.to_string_lossy()), "files": made.files.len() }))
             }).await
         }))
         .layer(DefaultBodyLimit::max(20 << 20)).layer(axum::middleware::from_fn(local_only)).with_state(app)

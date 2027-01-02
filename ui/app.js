@@ -576,7 +576,24 @@ async function songList(anchor) {
   const all = await fetch('/api/songs').then((r) => r.json()).catch(() => []);
   menu(anchor, item('New song', '', () => cmd('new_song')), all.length ? el('h3', { textContent: 'Your songs' }) : null, all.map((s) => item(s.title, `${s.tracks} track${s.tracks === 1 ? '' : 's'}, ${new Date(s.when * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`, () => cmd('open_song', { id: s.id }))));
 }
-async function exportAs(what, t) { if (what === 'wav') toast('Making the WAV…'); const r = await post('/api/export', { what, track: t, reveal: true }); if (r) toast(`Saved ${r.name}`); }
+async function exportAs(what, more = {}) { if (what === 'wav') toast(more.parts ? 'Making the WAV files…' : 'Making the WAV…'); const r = await post('/api/export', { what, ...more, reveal: true }); if (r) toast(r.files > 1 ? `Saved ${r.files} files` : `Saved ${r.name}`); }
+// What was chosen last time stays chosen until the window closes.
+const wavAs = { range: 'song', parts: '', format: '48000/24', mono: '', loudness: '' };
+function exportMenu(anchor) {
+  const { start, end } = song.loop, at = (b) => +(b / bar() + 1).toFixed(2), bars = at(end) - at(start) > 1 ? `bars ${at(start)} to ${+(at(end) - 1).toFixed(2)}` : `bar ${at(start)}`;
+  const pick = (label, k, opts, title) => el('label', { title }, label, el('select', { onchange: (e) => { wavAs[k] = e.target.value; } }, ...opts.map(([v, n]) => new Option(n, v, false, v === wavAs[k]))));
+  // From bar 1 there is no intro, and without groups nothing to take apart by.
+  if (!start && wavAs.range === 'intro_and_loop') wavAs.range = 'loop';
+  if (!song.groups.length && wavAs.parts === 'groups') wavAs.parts = '';
+  const save = () => { const [rate, bits] = wavAs.format.split('/').map(Number); shut(); exportAs('wav', { range: wavAs.range, rate, bits, mono: !!wavAs.mono, ...(wavAs.parts && { parts: [wavAs.parts] }), ...(wavAs.loudness && { loudness: +wavAs.loudness }) }); };
+  menu(anchor, item('MIDI, all tracks', 'Drag the file into Ableton to get one track per part', () => exportAs('midi')), T(track) ? item(`MIDI, only ${T(track).name}`, '', () => exportAs('midi', { track })) : null, item('WAV of the mix', 'What you hear now, 24-bit', () => exportAs('wav')),
+    el('h3', { textContent: 'WAV with options' }),
+    pick('Save', 'range', [['song', 'The whole song'], ['loop', `A loop, ${bars}`], ...(start ? [['intro_and_loop', 'The intro, then the loop']] : [])], 'A loop repeats without a gap. Mark its bars above the timeline.'),
+    pick('Files', 'parts', [['', 'One, the mix'], ...(song.groups.length ? [['groups', 'One for each group']] : []), ['tracks', 'One for each track']], 'The files line up, and together they are the mix.'),
+    pick('Format', 'format', [['48000/24', '48 kHz, 24-bit'], ['48000/16', '48 kHz, 16-bit'], ['44100/24', '44.1 kHz, 24-bit'], ['44100/16', '44.1 kHz, 16-bit (CD)'], ['32000/16', '32 kHz, 16-bit (small)'], ['96000/24', '96 kHz, 24-bit']], '48 kHz, 24-bit suits most programs. CD and some games want other ones.'),
+    pick('Channels', 'mono', [['', 'Stereo'], ['1', 'Mono']]), pick('Loudness', 'loudness', [['', 'As it is'], ['-14', 'Music online (-14)'], ['-16', 'Phones, podcasts (-16)'], ['-23', 'TV (-23)'], ['-11', 'Loud (-11)']], 'Turns the whole mix up or down to this level, in LUFS, without clipping.'),
+    el('div', { className: 'naming' }, el('button', { className: 'go', textContent: 'Save WAV', onclick: save })));
+}
 async function settingsMenu(anchor) {
   const [devs, mics] = await Promise.all(['devices', 'microphones'].map((k) => fetch(`/api/${k}`).then((r) => r.json()).catch(() => []))), a = S.audio || {}, set = (k) => (e) => cmd('settings', { [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value });
   const pick = (label, k, opts, val, num) => el('label', {}, label, el('select', { onchange: (e) => cmd('settings', { [k]: e.target.value === '' ? null : num ? +e.target.value : e.target.value }) }, ...opts.map(([v, n]) => el('option', { value: v, textContent: n, selected: v === val }))));
@@ -604,7 +621,7 @@ function tellSelection() { const m = { track: track === 'master' ? null : track,
 $('play').onclick = toggle; $('rec').onclick = record; $('hum').onclick = hum; $('versions').onclick = (e) => versionList(e.currentTarget); $('loop').onclick = () => cmd('set_loop', { on: !song.loop.on }); $('undo').onclick = () => cmd('undo'); $('redo').onclick = () => cmd('redo');
 for (const [id, k, f] of [['title', 'title', String], ['bpm', 'bpm', Number], ['sig', 'time_signature', String]]) { $(id).addEventListener('change', (e) => cmd('set_song', { [k]: f(e.target.value) }).then(() => render())); $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); }); }
 $('piano').onclick = () => { $('piano').blur(); cmd('settings', { keys: !settings.keys }); }; $('songs').onclick = (e) => songList(e.currentTarget); $('setup').onclick = (e) => settingsMenu(e.currentTarget); $('status').onclick = (e) => settingsMenu(e.currentTarget);
-$('export').onclick = (e) => menu(e.currentTarget, item('MIDI, all tracks', 'Drag the file into Ableton to get one track per part', () => exportAs('midi')), T(track) ? item(`MIDI, only ${T(track).name}`, '', () => exportAs('midi', track)) : null, item('WAV of the mix', 'What you hear now, 24-bit', () => exportAs('wav')));
+$('export').onclick = (e) => exportMenu(e.currentTarget);
 $('import').onclick = () => $('file').click();
 const bring = async (f) => {
   if (f && /\.sf2$/i.test(f.name)) { toast(`Adding the sounds in ${f.name}…`); const r = await post(`/api/sounds?name=${encodeURIComponent(f.name)}`, f); if (r) toast(`${r.text.split('. ')[0]}. Find them under Add instrument.`); return; }

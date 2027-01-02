@@ -40,7 +40,8 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     a.save();
     let b = App::new(dir.clone());
     assert_eq!((b.song().title.as_str(), b.song().clips.len()), ("Tide", 1));
-    let one = b.export("midi", None, None).unwrap(); let two = b.export("midi", None, None).unwrap();
+    let midi = || b.export(&json!({ "what": "midi" })).unwrap().files.remove(0);
+    let (one, two) = (midi(), midi());
     assert!(one != two && one.exists() && two.exists());
     assert!(b.command("open_song", &json!({ "id": "../settings" }), By::User, None).is_err());
     std::fs::remove_dir_all(dir).unwrap();

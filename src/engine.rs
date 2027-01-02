@@ -84,13 +84,12 @@ impl Slots {
     pub fn plan(&mut self, song: &Song) -> Plan {
         self.0.retain(|id, _| song.tracks.iter().any(|t| t.id == *id));
         self.1.retain(|id, _| song.groups.iter().any(|g| g.id == *id));
-        let solo = song.tracks.iter().any(|t| t.solo) || song.groups.iter().any(|g| g.solo);
         // A line that runs to the end of the song stays where it stopped, so a fade-out does not come back in the last echoes.
         let hold = |c: &Vec<Curve>| -> Vec<Curve> { c.iter().cloned().map(|mut c| { if let Some(l) = c.points.last().copied().filter(|l| l.0 >= song.end() - 0.01) { c.points.push((1e9, l.1)); } c }).collect() };
         let strips = song.tracks.iter().filter_map(|t| {
             let (slot, group) = (seat(&mut self.0, &t.id)?, song.group(t));
             let bus = group.and_then(|g| seat(&mut self.1, &g.id));
-            let on = !song.muted(t) && (!solo || t.solo || group.is_some_and(|g| g.solo));
+            let on = song.heard(t);
             let (sound, character) = Sound::of(t);
             Some(Strip {
                 slot, bus, sound, character, on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
@@ -163,6 +162,8 @@ pub struct Engine {
     plan: Box<Plan>, channels: Box<[Channel]>, buses: Box<[BusFx]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
     state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, click: (f32, f32, f32),
     live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32, still: bool, marked: usize,
+    /// For exports of one part: how the whole mix was turned down. `deaf` says that the note being started is not in that part.
+    tape: Tape, deaf: bool,
 }
 
 /// A silent voice, or else the one that will be missed least.
@@ -174,7 +175,7 @@ impl Engine {
         Engine {
             shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(), buses: (0..MAX_TRACKS).map(|_| BusFx::default()).collect(),
             reverb: Reverb::new(rate), delay: Delay::new(rate), eq: EqFx::default(), comp: CompFx::default(), limiter: Limiter::default(),
-            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0,
+            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0, tape: Tape::Off, deaf: false,
         }
     }
 
@@ -184,8 +185,8 @@ impl Engine {
     fn note(&mut self, slot: usize, sound: Sound, p: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
         self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let ch = &mut self.channels[slot];
-        ch.woken |= ch.quiet;
-        ch.quiet = false;
+        // A note nobody will hear still takes its random numbers, so the others get the same ones as in the mix.
+        if !self.deaf { ch.woken |= ch.quiet; ch.quiet = false; }
         if sound.mono { for v in &mut ch.voices { if v.active() { v.choke(); } } }
         for part in sound.parts.iter().flatten() { self.part(slot, part, p, v, x, left); }
     }
@@ -198,6 +199,7 @@ impl Engine {
         let (p, ch) = (p as u8, &mut self.channels[slot]);
         let same = |o: &Voice| o.active() && o.shape.layer == shape.layer;
         if let Some(preset) = part.preset {
+            if self.deaf { return; }
             // One key may sound several recordings at once, such as a left and a right one.
             for (z, zone) in preset.zones.iter().enumerate().filter(|(_, z)| (z.keys.0..=z.keys.1).contains(&p) && (z.vels.0..=z.vels.1).contains(&v)) {
                 if zone.group > 0 { for o in &mut ch.voices { if same(o) && o.group == zone.group && o.age > 0 { o.choke(); } } }
@@ -213,6 +215,7 @@ impl Engine {
         if id == "sub808" { for v in &mut ch.voices { if same(v) && !v.released() { v.choke(); } } }
         let i = free(&ch.voices);
         self.seed = self.seed.wrapping_add(shape.layer as u32 * 7919);
+        if self.deaf { return; }
         ch.voices[i].start(inst, part.patch, p, v, x, left, self.rate, &self.bank, self.seed);
         if struck { ch.voices[i].key = key; }
         if !shape.plain { ch.voices[i].fit(key, shape); }
@@ -266,6 +269,7 @@ impl Engine {
     fn trigger(&mut self, to: f64) {
         for k in 0..self.plan.strips.len() {
             let slot = self.plan.strips[k].slot;
+            self.deaf = self.tape.replays() && !self.plan.strips[k].on;
             while let Some(n) = self.plan.strips[k].notes.get(self.channels[slot].cursor).copied().filter(|n| n.s < to - 1e-9) {
                 self.channels[slot].cursor += 1;
                 if self.still { continue; }
@@ -273,6 +277,7 @@ impl Engine {
                 self.note(slot, self.plan.strips[k].sound, n.p, n.v, n.x, Some(left as i64));
             }
         }
+        self.deaf = false;
     }
     fn tick(&mut self, from: f64, to: f64) {
         let b = self.plan.beat;
@@ -365,7 +370,7 @@ impl Engine {
             // Reverb and echoes get the same treatment as the sound they come from, so the group changes as a whole.
             let eq = if b.curves.is_empty() { b.eq.clone() } else { eq_at(&b.eq, &b.curves, self.pos) };
             for (fx, buf) in fx.eq.iter_mut().zip(&mut fx.bufs) { fx.run(&eq, self.rate, &mut buf[..n]); }
-            let (squeeze, step) = fx.comp.run(&b.comp, self.rate, &mut fx.bufs[0][..n]);
+            let (squeeze, step) = self.tape.compress(&mut fx.comp, &b.comp, self.rate, &mut fx.bufs[0][..n]);
             let to = b.volume + value(&b.curves, Knob::Volume, self.pos).unwrap_or(0.0);
             let goal = if to > -59.9 { db(to as f32) } else { 0.0 };
             let was = fx.gain.unwrap_or(goal);
@@ -389,14 +394,14 @@ impl Engine {
         let mix = &mut mix[..n];
         let moving = &self.plan.master.3;
         if moving.is_empty() { self.eq.run(&self.plan.master.1, self.rate, mix); } else { self.eq.run(&eq_at(&self.plan.master.1, moving, self.pos), self.rate, mix); }
-        self.comp.run(&self.plan.master.2, self.rate, mix);
+        self.tape.compress(&mut self.comp, &self.plan.master.2, self.rate, mix);
         let goal = self.plan.master.0 * db(value(moving, Knob::Volume, self.pos).unwrap_or(0.0) as f32);
         if self.master == 0.0 { self.master = goal; }
         let (from, to) = (self.master, if (goal - self.master).abs() < 1e-5 { goal } else { self.master + (goal - self.master) * 0.3 });
         for (i, f) in mix.iter_mut().enumerate() { let g = from + (to - from) * (i + 1) as f32 / n as f32; f[0] *= g; f[1] *= g; }
         self.master = to;
         if self.click.2 > 1e-4 { for f in mix.iter_mut() { self.click.0 = (self.click.0 + self.click.1 / self.rate).fract(); let x = (std::f32::consts::TAU * self.click.0).sin() * self.click.2; self.click.2 *= 0.9988; f[0] += x; f[1] += x; } }
-        self.limiter.run(self.rate, mix);
+        self.tape.limit(&mut self.limiter, self.rate, mix);
         let mut peak = 0f32;
         for (o, f) in out.chunks_exact_mut(2).zip(mix) { o.copy_from_slice(f); peak = peak.max(f[0].abs()).max(f[1].abs()); }
         self.shared.peak(MAX_TRACKS, peak);
@@ -422,14 +427,18 @@ pub fn bounce(song: &Song, tail: f32) -> Vec<f32> { bounce_part(song, 0.0, song.
 pub fn bounce_part(song: &Song, from: f64, to: f64, tail: f32) -> Vec<f32> {
     let mut song = song.clone();
     song.looping.on = false;
+    render(&song, from, song.tempo().seconds(from, to.max(from)) + tail as f64, Tape::Off).0
+}
+/// Renders this many seconds from a beat on, going round the song's loop when it is on. Also gives back what was recorded.
+pub fn render(song: &Song, from: f64, secs: f64, tape: Tape) -> (Vec<f32>, Vec<f32>) {
     let shared = Arc::new(Shared::default());
     let mut e = Engine::new(shared.clone());
-    shared.send(Msg::Plan(Box::new(Slots::default().plan(&song))));
+    e.tape = tape;
+    shared.send(Msg::Plan(Box::new(Slots::default().plan(song))));
     shared.send(Msg::Play(from));
-    let secs = song.tempo().seconds(from, to.max(from)) + tail as f64;
     let mut out = vec![0f32; (secs * bank::RATE as f64) as usize * 2];
     for b in out.chunks_mut(512) { e.process(b); }
-    out
+    (out, if let Tape::Record(t) = e.tape { t } else { vec![] })
 }
 /// What a listener would notice, as numbers: loudness in LUFS (BS.1770), peak in dBFS, and the level
 /// of the lows (under 200 Hz), mids and highs (over 4 kHz) in dB.
@@ -462,12 +471,4 @@ pub fn measure(samples: &[f32]) -> Measure {
     let gate = mean(&blocks) / 10.0;
     let loud: Vec<f64> = blocks.into_iter().filter(|p| *p > gate).collect();
     Measure { lufs: db(mean(&loud)) - 0.691, peak: 2.0 * db(peak), bands: bands.map(|b| db(b / (samples.len() / 2).max(1) as f64)) }
-}
-pub fn wav(samples: &[f32]) -> Vec<u8> {
-    let (rate, bytes) = (bank::RATE as u32, samples.len() as u32 * 3);
-    let mut o = Vec::with_capacity(bytes as usize + 44);
-    o.extend(b"RIFF"); o.extend((36 + bytes).to_le_bytes()); o.extend(b"WAVEfmt "); o.extend(16u32.to_le_bytes()); o.extend(1u16.to_le_bytes()); o.extend(2u16.to_le_bytes());
-    o.extend(rate.to_le_bytes()); o.extend((rate * 6).to_le_bytes()); o.extend(6u16.to_le_bytes()); o.extend(24u16.to_le_bytes()); o.extend(b"data"); o.extend(bytes.to_le_bytes());
-    for s in samples { o.extend(&((s.clamp(-1.0, 1.0) * 8388607.0) as i32).to_le_bytes()[..3]); }
-    o
 }

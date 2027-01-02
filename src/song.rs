@@ -369,6 +369,18 @@ impl Song {
     }
     pub fn group(&self, t: &Track) -> Option<&Group> { let id = t.group.as_ref()?; self.groups.iter().find(|g| g.id == *id) }
     pub fn muted(&self, t: &Track) -> bool { t.mute || self.group(t).is_some_and(|g| g.mute) }
+    /// Whether a track sounds in the mix, given everything that is muted or soloed.
+    pub fn heard(&self, t: &Track) -> bool {
+        let solo = self.tracks.iter().any(|t| t.solo) || self.groups.iter().any(|g| g.solo);
+        !self.muted(t) && (!solo || t.solo || self.group(t).is_some_and(|g| g.solo))
+    }
+    /// What one track or group adds to the mix as it sounds now. A part that is silent in the mix stays silent.
+    pub fn share(&self, id: &str) -> Song {
+        let mut s = self.clone();
+        for (t, o) in s.tracks.iter_mut().zip(&self.tracks) { (t.solo, t.mute) = (false, !self.heard(o) || (o.id != id && o.group.as_deref() != Some(id))); }
+        for g in &mut s.groups { (g.mute, g.solo) = (false, false); }
+        s
+    }
     fn group_at(&self, r: &str) -> Res<usize> {
         self.groups.iter().position(|g| g.id == r).or_else(|| self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(r))).ok_or_else(|| {
             let all: Vec<_> = self.groups.iter().map(|g| format!("{} ({})", g.id, g.name)).collect();

@@ -8,6 +8,7 @@ pub mod bank;
 pub mod change;
 pub mod cli;
 pub mod engine;
+pub mod export;
 pub mod fonts;
 pub mod fx;
 pub mod history;

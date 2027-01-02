@@ -3,6 +3,7 @@ use crate::bank::Rng;
 use crate::recipe::Recipe;
 use crate::song::{Comp, Eq};
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 pub fn db(x: f32) -> f32 { 10f32.powf(x / 20.0) }
 type Frame = [f32; 2];
@@ -76,6 +77,8 @@ impl CompFx {
         for f in buf { self.gain += step; f[0] *= self.gain; f[1] *= self.gain; }
         (was, step)
     }
+    /// Changes a sound the way another one was changed before.
+    fn repeat(&mut self, (was, step): (f32, f32), buf: &mut [Frame]) -> (f32, f32) { self.gain = was; for f in buf { self.gain += step; f[0] *= self.gain; f[1] *= self.gain; } (was, step) }
 }
 
 /// What a layered instrument does to all of its notes together.
@@ -176,6 +179,28 @@ impl CharacterFx {
     }
 }
 
+/// How the compressors of the groups and the master, and the limiter, moved while the whole song played. Played back over one part
+/// of the song, they turn it down just as they did in the mix, so that all the parts together are the mix again.
+#[derive(Default)]
+pub enum Tape { #[default] Off, Record(Vec<f32>), Replay(Arc<Vec<f32>>, usize) }
+impl Tape {
+    pub fn replays(&self) -> bool { matches!(self, Tape::Replay(..)) }
+    fn next(&mut self) -> f32 { match self { Tape::Replay(t, at) => { *at += 1; t.get(*at - 1).copied().unwrap_or(1.0) } _ => 1.0 } }
+    pub fn compress(&mut self, fx: &mut CompFx, c: &Comp, rate: f32, buf: &mut [Frame]) -> (f32, f32) {
+        if self.replays() { let how = (self.next(), self.next()); return fx.repeat(how, buf); }
+        let how = fx.run(c, rate, buf);
+        if let Tape::Record(t) = self { t.extend([how.0, how.1]); }
+        how
+    }
+    pub fn limit(&mut self, fx: &mut Limiter, rate: f32, buf: &mut [Frame]) {
+        match self {
+            Tape::Off => fx.run(rate, buf, |_| {}),
+            Tape::Record(t) => fx.run(rate, buf, |g| t.push(g)),
+            Tape::Replay(..) => for f in buf { let g = self.next(); f[0] *= g; f[1] *= g; },
+        }
+    }
+}
+
 /// Eight delay lines feeding each other: a smooth medium hall.
 pub struct Reverb { lines: [Vec<f32>; 8], at: [usize; 8], damp: [f32; 8], diff: [Vec<f32>; 4], dat: [usize; 4], pre: Vec<f32>, pat: usize, fb: [f32; 8], hp: [f32; 2] }
 impl Reverb {
@@ -229,7 +254,8 @@ impl Delay {
 pub struct Limiter { gain: f32, pub reduction: f32 }
 impl Default for Limiter { fn default() -> Self { Limiter { gain: 1.0, reduction: 0.0 } } }
 impl Limiter {
-    pub fn run(&mut self, rate: f32, buf: &mut [Frame]) {
+    /// `note` is told how far each frame was turned down.
+    pub fn run(&mut self, rate: f32, buf: &mut [Frame], mut note: impl FnMut(f32)) {
         let (ceiling, back) = (0.89, 1.0 - (-1.0 / (0.09 * rate)).exp());
         let mut low = 1f32;
         for f in buf {
@@ -238,6 +264,7 @@ impl Limiter {
             self.gain = if want < self.gain { want } else { self.gain + (want - self.gain) * back };
             low = low.min(self.gain);
             f[0] *= self.gain; f[1] *= self.gain;
+            note(self.gain);
         }
         self.reduction = -20.0 * low.log10();
     }
