@@ -475,11 +475,11 @@ function desk(t, g) {
     el('label', { className: 'knob' }, 'Group', el('select', { title: 'Mix this track together with others', onchange: async (e) => { const v = e.target.value; if (v === 'new') { const d = await cmd('group_tracks', { tracks: [t.id] }); if (d) { choose(d.id); render(); } } else cmd('update_track', { track: t.id, group: v }); } }, new Option('None', ''), ...song.groups.map((x) => new Option(x.name, x.id, false, x.id === t.group)), new Option('New group', 'new')))));
   if (t) {
     // Moving any of these turns the instrument into one of the track's own.
-    const own = kind(t).recipe || {}, made = own.layers || [], make = (k) => (v) => slide('make_instrument', { track: t.id, [k]: v }, `made-${k}-${stamp}`), named = (l) => l.synth ? 'Synth' : inst(l.sound).label;
+    const own = kind(t).recipe || {}, made = own.layers || [], make = (k) => (v) => slide('make_instrument', { track: t.id, [k]: v }, `made-${k}-${stamp}`), named = (l) => l.drums?.length ? l.drums.map((d) => d[0].toUpperCase() + d.slice(1).replace(/(tom|hat)$/, ' $1').trim()).join(', ') : l.synth ? 'Synth' : inst(l.sound).label;
     const layers = made.map((l) => ({ ...l })), layer = (i) => (v) => { layers[i].volume = v; slide('make_instrument', { track: t.id, layers }, `made-layers-${stamp}`); };
     parts.push(el('section', {}, el('h2', {}, 'Sound', el('button', { textContent: 'Save', title: 'Keep this sound in My instruments, for every song', onclick: async () => { const d = await cmd('save_instrument', { track: t.id }); if (d) toast(`${d.text.split('. ')[0]}.`); } })),
       ...(layers.length > 1 ? layers.map((l, i) => knob(named(l), -60, 12, 0.5, l.volume, dB, layer(i), made[i].volume)) : []),
-      ...[['wobble', 'Wobble'], ['drive', 'Drive'], ['crush', 'Grit'], ['noise', 'Hiss'], ['chorus', 'Chorus']].map(([k, n]) => knob(n, 0, 1, 0.01, own[k] || 0, pct, make(k), 0))));
+      ...[['wobble', 'Wobble'], ['drive', 'Drive'], ['amp', 'Guitar amp'], ['crush', 'Grit'], ['noise', 'Hiss'], ['chorus', 'Chorus']].map(([k, n]) => knob(n, 0, 1, 0.01, own[k] || 0, pct, make(k), 0))));
   }
   if (g) parts.push(el('section', {}, el('h2', { textContent: 'Group' }), el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: 'Ungroup', title: 'Its tracks stay; the volume, EQ and compression here go', onclick: () => cmd('ungroup', { group: g.id }) })), knob('Volume', -60, 6, 0.5, g.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
   else if (!t) parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0)));

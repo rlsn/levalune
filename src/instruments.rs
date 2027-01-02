@@ -27,6 +27,17 @@ pub const INSTRUMENTS: &[Instrument] = &[
     i("acid", "Acid bass", (28, 67), 38, "squelchy resonant bass; acid house, techno. One note at a time"),
     i("synthbrass", "Synth brass", (40, 88), 62, "warm 80s analog brass; stabs, fanfares, synthwave chords"),
     Instrument { id: "dustkit", label: "Dusty drums", drums: true, range: (0, 127), gm: 0, about: "acoustic kit off an old sampler, crunchy and dark; lo-fi, boom bap" },
+    i("bells", "Glass bells", (48, 100), 14, "ringing FM bells; intros, sparkle over chords, game menus"),
+    i("glasskeys", "Glass keys", (36, 96), 5, "bright 80s FM electric piano; ballads, synthwave, city pop"),
+    i("wobblebass", "Wobble bass", (24, 55), 38, "filter opens and closes twice a beat; dubstep, heavy drops. One note at a time, held"),
+    i("growlbass", "Growl bass", (24, 55), 39, "snarling bass that says oh-ah once a beat; dubstep, boss fights. One note at a time, held"),
+    i("choir", "Synth choir", (40, 84), 52, "voices singing ah; epic pads, dark chords, boss fights"),
+    i("robot", "Robot voice", (40, 76), 85, "talks through a, e, o, u; electronic hooks. One note at a time"),
+    i("chiplead", "Chip lead", (48, 100), 80, "thin pulse wave of an old game console; 8-bit melodies"),
+    i("chiparp", "Chip arpeggio", (40, 88), 80, "one key runs quickly through root, fifth and octave; 8-bit backing"),
+    i("distguitar", "Distorted guitar", (28, 84), 30, "electric guitar through a loud amp; power chords (root and fifth) and riffs, metal, rock"),
+    i("noisesweep", "Riser", (36, 84), 97, "noise and pitch climbing for about three seconds; builds before a drop. Hold one note"),
+    Instrument { id: "synthkit", label: "Synth drums", drums: true, range: (0, 127), gm: 24, about: "punchy drums made from scratch by the synth; electronic, game music. Its drums can be redesigned one by one" },
 ];
 
 pub const DRUMS: &[(&str, u8)] = &[

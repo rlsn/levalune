@@ -80,15 +80,15 @@ impl CompFx {
 
 /// What a layered instrument does to all of its notes together.
 #[derive(Clone, Copy, PartialEq)]
-pub struct Character { wobble: f32, drive: f32, crush: f32, noise: f32, chorus: f32, gain: f32, cuts: [f32; 2] }
-impl Default for Character { fn default() -> Self { Character { wobble: 0.0, drive: 0.0, crush: 0.0, noise: 0.0, chorus: 0.0, gain: 1.0, cuts: [20.0, 20000.0] } } }
+pub struct Character { wobble: f32, amp: f32, drive: f32, crush: f32, noise: f32, chorus: f32, gain: f32, cuts: [f32; 2] }
+impl Default for Character { fn default() -> Self { Character { wobble: 0.0, amp: 0.0, drive: 0.0, crush: 0.0, noise: 0.0, chorus: 0.0, gain: 1.0, cuts: [20.0, 20000.0] } } }
 impl Character {
-    pub fn of(r: &Recipe) -> Self { Character { wobble: r.wobble as f32, drive: r.drive as f32, crush: r.crush as f32, noise: r.noise as f32, chorus: r.chorus as f32, gain: db(r.volume as f32), cuts: [r.low_cut as f32, r.high_cut as f32] } }
-    fn list(&self) -> [f32; 7] { [self.drive, self.crush, self.noise, self.chorus, self.gain, self.cuts[0].ln(), self.cuts[1].ln()] }
+    pub fn of(r: &Recipe) -> Self { Character { wobble: r.wobble as f32, amp: r.amp as f32, drive: r.drive as f32, crush: r.crush as f32, noise: r.noise as f32, chorus: r.chorus as f32, gain: db(r.volume as f32), cuts: [r.low_cut as f32, r.high_cut as f32] } }
+    fn list(&self) -> [f32; 8] { [self.drive, self.crush, self.noise, self.chorus, self.gain, self.cuts[0].ln(), self.cuts[1].ln(), self.amp] }
 }
 /// Makes that character. None of it holds the sound back: wobble bends the notes themselves, and chorus only adds to them.
-pub struct CharacterFx { now: Option<[f32; 7]>, turn: [f32; 4], held: f32, hold: Frame, cuts: [Biquad; 2], line: Vec<Frame>, at: usize, air: f32, rng: Rng, hiss: [Frame; 2], pop: f32 }
-impl Default for CharacterFx { fn default() -> Self { CharacterFx { now: None, turn: [0.0; 4], held: 1.0, hold: [0.0; 2], cuts: [Biquad::default(); 2], line: vec![[0.0; 2]; 4096], at: 0, air: 0.0, rng: Rng(0x2545F491), hiss: [[0.0; 2]; 2], pop: 0.0 } } }
+pub struct CharacterFx { now: Option<[f32; 8]>, amp: [Biquad; 6], amp_rate: f32, turn: [f32; 4], held: f32, hold: Frame, cuts: [Biquad; 2], line: Vec<Frame>, at: usize, air: f32, rng: Rng, hiss: [Frame; 2], pop: f32 }
+impl Default for CharacterFx { fn default() -> Self { CharacterFx { now: None, amp: [Biquad::default(); 6], amp_rate: 0.0, turn: [0.0; 4], held: 1.0, hold: [0.0; 2], cuts: [Biquad::default(); 2], line: vec![[0.0; 2]; 4096], at: 0, air: 0.0, rng: Rng(0x2545F491), hiss: [[0.0; 2]; 2], pop: 0.0 } } }
 impl CharacterFx {
     /// How far off pitch a worn tape runs at this moment, in semitones.
     pub fn wow(&mut self, c: &Character, n: usize, rate: f32) -> f32 {
@@ -103,8 +103,26 @@ impl CharacterFx {
         let goal = c.list();
         let now = self.now.get_or_insert(goal);
         for (a, b) in now.iter_mut().zip(goal) { *a += (b - *a) * 0.12; if (b - *a).abs() < 1e-3 { *a = b; } }
-        let [drive, crush, noise, chorus, gain, low, high] = *now;
+        let [drive, crush, noise, chorus, gain, low, high, amp] = *now;
         if *c == Character::default() && *now == goal { self.now = None; self.air = 0.0; return; }
+        if amp > 0.0 {
+            if self.amp_rate != rate {
+                self.amp_rate = rate;
+                // Less bass and treble go in, so chords stay clear; the speaker takes the fizz off what comes out.
+                for (b, (kind, f, gain)) in self.amp.iter_mut().zip([(3, 130.0, 0.0), (4, 3600.0, 0.0), (4, 4300.0, 0.0), (4, 5400.0, 0.0), (1, 1900.0, 5.0), (3, 85.0, 0.0)]) { b.set(kind, rate, f, gain); }
+            }
+            let mut dry = [[0f32; 2]; crate::synth::CHUNK];
+            let dry = &mut dry[..buf.len()];
+            dry.copy_from_slice(buf);
+            let (before, after) = self.amp.split_at_mut(2);
+            for b in before { b.run(buf); }
+            let (g, lean, back) = (4.0 + 90.0 * amp * amp, 0.25f32, 0.11);
+            for f in buf.iter_mut() { for x in f { *x = ((*x * g + lean).tanh() - lean.tanh()) * back; } }
+            for b in after { b.run(buf); }
+            // The first bit of the knob fades it in.
+            let wet = (amp * 8.0).min(1.0);
+            for (f, d) in buf.iter_mut().zip(dry) { for c in 0..2 { f[c] = d[c] + (f[c] - d[c]) * wet; } }
+        } else if self.amp_rate > 0.0 { self.amp_rate = 0.0; self.amp = [Biquad::default(); 6]; }
         if drive > 0.0 {
             let g = 1.0 + 14.0 * drive * drive; let back = 1.0 / g.powf(0.7);
             for f in buf.iter_mut() { for x in f { *x = (*x * g).tanh() * back; } }

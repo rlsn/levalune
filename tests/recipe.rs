@@ -19,10 +19,13 @@ const EPIANO_ON_PAD: &str = r#"{"name": "Dusty keys", "layers": [{"sound": "epia
 fn dusty() -> Value { serde_json::from_str(EPIANO_ON_PAD).unwrap() }
 
 #[test] fn built_in_recipes_are_sound() {
-    for id in ["lofikeys", "feltpiano", "tapestrings", "supersaw", "reese", "acid", "synthbrass", "dustkit"] {
+    for id in ["lofikeys", "feltpiano", "tapestrings", "supersaw", "reese", "acid", "synthbrass", "dustkit", "bells", "glasskeys", "wobblebass", "growlbass", "choir", "robot", "chiplead", "chiparp", "distguitar", "noisesweep", "synthkit"] {
         let (r, i) = (recipe::built_in(id).unwrap_or_else(|| panic!("{id} has no recipe")), instrument(id).unwrap());
         assert_eq!(r.clone().clean().as_ref(), Ok(r), "{id} is out of bounds");
         assert_eq!((r.drums, r.name.as_str()), (i.drums, i.label));
+        // Every one of them makes a sound and ends: drums by themselves, the others once let go.
+        let x = play(json!({ "from": id }), if i.drums { "0 1 kick; 0.5 1 snare; 1 0.5 openhat; 1 1 crash" } else { "0 1 C3 100" });
+        assert!(rms(&x[..48000]) > 1e-3, "{id} is silent");
     }
 }
 #[test] fn a_stack_is_made_changed_and_undone_as_one_track() {
@@ -54,7 +57,14 @@ fn dusty() -> Value { serde_json::from_str(EPIANO_ON_PAD).unwrap() }
     no(json!({ "layers": [] }), "layers");
     no(json!({ "layers": [{ "sound": "theremin" }] }), "theremin");
     no(json!({ "layers": [{ "sound": "piano", "wobble": 1 }] }), "wobble");
-    no(json!({ "layers": [{ "synth": { "fm": 1 } }] }), "fm");
+    no(json!({ "layers": [{ "synth": { "wub": 1 } }] }), "wub");
+    no(json!({ "layers": [{ "synth": { "fm": 1 } }] }), "sine");
+    no(json!({ "layers": [{ "synth": { "vowel": "xy" } }] }), "vowel");
+    no(json!({ "layers": [{ "synth": { "arp": [0, 1, 2, 3, 4, 5, 6, 7, 8] } }] }), "8 steps");
+    no(json!({ "layers": [{ "sound": "kit808" }, { "synth": {} }] }), "which drums");
+    no(json!({ "layers": [{ "sound": "piano", "drums": ["kick"] }, { "sound": "kit808" }] }), "two tracks");
+    no(json!({ "layers": [{ "sound": "kit808", "drums": ["gong"] }] }), "gong");
+    no(json!({ "layers": [{ "sound": "kit808", "drums": ["kick"], "skip_drums": ["snare"] }] }), "not both");
     no(json!({ "layers": [{ "sound": "piano", "synth": {} }] }), "not both");
     no(json!({ "layers": [{ "synth": { "saw": 0 } }] }), "no sound");
     no(json!({ "layers": [{ "sound": "lofikeys" }] }), "from");
@@ -78,7 +88,7 @@ fn dusty() -> Value { serde_json::from_str(EPIANO_ON_PAD).unwrap() }
     assert!(rms(&long[38400..43200]) > 0.01 && rms(&short[38400..43200]) < 0.001);
 }
 #[test] fn character_never_delays_a_note() {
-    let all = json!({ "wobble": 1, "drive": 0.1, "chorus": 1, "crush": 0.1, "high_cut": 15000, "low_cut": 30 });
+    let all = json!({ "wobble": 1, "drive": 0.1, "amp": 0.05, "chorus": 1, "crush": 0.1, "high_cut": 15000, "low_cut": 30 });
     for id in ["kit808", "piano", "pluck"] {
         let notes = if id == "kit808" { "1 1 rim 120" } else { "1 1 C5 120" };
         let plain = play(json!({ "from": id }), notes);

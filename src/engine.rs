@@ -8,8 +8,8 @@ use crate::fx::*;
 use crate::fonts;
 use crate::instruments::{self, Instrument};
 use crate::song::{Bend, Comp, Eq, Note, Song, Track};
-use crate::recipe::{self, LAYERS, Recipe};
-use crate::synth::{CHUNK, PLAIN, Patch, Shape, Voice};
+use crate::recipe::{self, KIT_LAYERS, Recipe};
+use crate::synth::{CHUNK, PLAIN, Patch, Shape, Voice, nearest_drum};
 use crossbeam_queue::ArrayQueue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,19 +26,20 @@ pub struct Bus { pub slot: usize, volume: f64, eq: Eq, comp: Comp, curves: Vec<C
 pub struct Strip { pub slot: usize, bus: Option<usize>, sound: Sound, character: Character, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
 /// What a track plays with: usually one sound, or a few played as one.
 #[derive(Clone, Copy)]
-pub struct Sound { parts: [Option<Part>; LAYERS], mono: bool }
+pub struct Sound { parts: [Option<Part>; KIT_LAYERS], mono: bool }
 impl Sound {
     fn of(t: &Track) -> (Sound, Character) {
-        let Some(r) = t.recipe.as_deref().or_else(|| recipe::built_in(&t.instrument)) else { return (Sound { parts: [Some(Part::of(&t.instrument)), None, None, None], mono: false }, Character::default()) };
+        let Some(r) = t.recipe.as_deref().or_else(|| recipe::built_in(&t.instrument)) else { let mut parts = [None; KIT_LAYERS]; parts[0] = Some(Part::of(&t.instrument)); return (Sound { parts, mono: false }, Character::default()) };
         (Sound::layered(r), Character::of(r))
     }
     fn layered(r: &Recipe) -> Sound {
-        let mut parts = [None; LAYERS];
+        let mut parts = [None; KIT_LAYERS];
         for (i, (slot, l)) in parts.iter_mut().zip(&r.layers).enumerate() {
             let mut p = Part::of(if l.synth.is_some() { "lead" } else { &l.sound });
-            p.patch = l.synth.as_ref().map(Patch::of);
+            p.patch = l.synth.as_ref().map(|s| Patch::of(s, r.drums));
+            p.keys = l.keys();
             // A drum's number says which drum it is, so a kit is tuned rather than moved.
-            p.up = if r.drums { 0 } else { l.transpose.round() as i32 };
+            p.up = if r.drums && p.patch.is_none() { 0 } else { l.transpose.round() as i32 };
             let g = gains(true, l.volume, l.pan);
             p.shape = Shape { plain: false, layer: i as u8, gain: g, tune: (l.transpose - p.up as f64) as f32, attack: l.attack.map(|x| x as f32), release: l.release.map(|x| x as f32), low_cut: l.low_cut as f32, high_cut: l.high_cut as f32 };
             *slot = Some(p);
@@ -48,10 +49,12 @@ impl Sound {
 }
 /// One layer: a built-in instrument, a recorded one with its samples, or a synth made from scratch.
 #[derive(Clone, Copy)]
-struct Part { inst: &'static Instrument, preset: Option<&'static fonts::Preset>, patch: Option<Patch>, up: i32, shape: Shape }
+struct Part { inst: &'static Instrument, preset: Option<&'static fonts::Preset>, patch: Option<Patch>, up: i32, shape: Shape,
+    /// The drums it plays, one bit each. Pitched sounds play every key.
+    keys: u128 }
 impl Part {
     fn of(id: &str) -> Part {
-        let part = |inst, preset| Part { inst, preset, patch: None, up: 0, shape: PLAIN };
+        let part = |inst, preset| Part { inst, preset, patch: None, up: 0, shape: PLAIN, keys: !0 };
         let (inst, preset) = (instruments::instrument_or_missing(id), fonts::preset(id));
         // Without its pack, a recorded instrument falls back to the nearest built-in one.
         if preset.is_none() && fonts::is_pack_id(id) { let near = if inst.drums { "kitrock" } else { instruments::for_program(inst.gm) }; return part(instruments::instrument(near).unwrap(), None); }
@@ -187,7 +190,10 @@ impl Engine {
         for part in sound.parts.iter().flatten() { self.part(slot, part, p, v, x, left); }
     }
     fn part(&mut self, slot: usize, part: &Part, key: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
-        let (shape, p) = (part.shape, key as i32 + part.up);
+        if part.keys != !0 && part.keys >> nearest_drum(key) & 1 == 0 { return; }
+        // Which drum it is comes from the key; how high a synth plays it does not.
+        let struck = part.patch.is_some_and(|p| p.hit);
+        let (shape, p) = (part.shape, if struck { 60 } else { key as i32 } + part.up);
         if !(0..=127).contains(&p) { return; }
         let (p, ch) = (p as u8, &mut self.channels[slot]);
         let same = |o: &Voice| o.active() && o.shape.layer == shape.layer;
@@ -202,11 +208,13 @@ impl Engine {
             return;
         }
         let (inst, id) = (part.inst, if part.patch.is_some() { "" } else { part.inst.id });
-        if matches!(id, "kit808" | "kitrock") && matches!(p, 42 | 44 | 46) { for v in &mut ch.voices { if same(v) && v.is_hat() { v.choke(); } } }
+        // A hat closes the one before it, whichever layer played that, but not what started together with it.
+        if (struck || matches!(id, "kit808" | "kitrock")) && matches!(key, 42 | 44 | 46) { for v in &mut ch.voices { if v.is_hat() && (same(v) || v.age > 0) { v.choke(); } } }
         if id == "sub808" { for v in &mut ch.voices { if same(v) && !v.released() { v.choke(); } } }
         let i = free(&ch.voices);
         self.seed = self.seed.wrapping_add(shape.layer as u32 * 7919);
         ch.voices[i].start(inst, part.patch, p, v, x, left, self.rate, &self.bank, self.seed);
+        if struck { ch.voices[i].key = key; }
         if !shape.plain { ch.voices[i].fit(key, shape); }
     }
     fn bpm(&self) -> f64 { self.plan.tempo.bpm(self.pos) }
@@ -257,12 +265,12 @@ impl Engine {
     /// Starts every note between two beats.
     fn trigger(&mut self, to: f64) {
         for k in 0..self.plan.strips.len() {
-            let (slot, inst) = (self.plan.strips[k].slot, self.plan.strips[k].sound);
+            let slot = self.plan.strips[k].slot;
             while let Some(n) = self.plan.strips[k].notes.get(self.channels[slot].cursor).copied().filter(|n| n.s < to - 1e-9) {
                 self.channels[slot].cursor += 1;
                 if self.still { continue; }
                 let left = self.plan.tempo.seconds(n.s, n.s + n.d) * self.rate as f64;
-                self.note(slot, inst, n.p, n.v, n.x, Some(left as i64));
+                self.note(slot, self.plan.strips[k].sound, n.p, n.v, n.x, Some(left as i64));
             }
         }
     }
@@ -315,6 +323,7 @@ impl Engine {
         self.advance(n);
         let (mut mix, mut rev, mut del) = ([[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK]);
         for b in &self.plan.buses { self.buses[b.slot].bufs = Default::default(); }
+        let bpm = self.plan.tempo.bpm(self.pos) as f32;
         for s in &self.plan.strips {
             let ch = &mut self.channels[s.slot];
             let at = |k| value(&s.curves, k, self.pos);
@@ -331,7 +340,7 @@ impl Engine {
             let buf = &mut buf[..n];
             let mut any = false;
             let wow = ch.character.wow(&s.character, n, self.rate);
-            for v in &mut ch.voices { if v.active() { any = true; v.render(buf, self.rate, &self.bank, wow); } }
+            for v in &mut ch.voices { if v.active() { any = true; v.render(buf, self.rate, &self.bank, wow, bpm); } }
             ch.character.run(&s.character, any, self.rate, buf);
             if s.curves.is_empty() { ch.eq.run(&s.eq, self.rate, buf); } else { ch.eq.run(&eq_at(&s.eq, &s.curves, self.pos), self.rate, buf); }
             ch.comp.run(&s.comp, self.rate, buf);

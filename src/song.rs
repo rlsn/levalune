@@ -259,7 +259,7 @@ struct GroupArgs { group: String, name: Option<String>, volume: Option<f64>, mut
 struct UngroupArgs { group: String }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct MakeArgs {
-    track: Option<String>, from: Option<String>, name: Option<String>, layers: Option<Vec<Value>>, volume: Option<f64>, wobble: Option<f64>, drive: Option<f64>, crush: Option<f64>, noise: Option<f64>, chorus: Option<f64>,
+    track: Option<String>, from: Option<String>, name: Option<String>, layers: Option<Vec<Value>>, volume: Option<f64>, wobble: Option<f64>, drive: Option<f64>, amp: Option<f64>, crush: Option<f64>, noise: Option<f64>, chorus: Option<f64>,
     low_cut: Option<f64>, high_cut: Option<f64>, mono: Option<bool>,
 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
@@ -439,7 +439,7 @@ impl Song {
         t.name = t.sound_name().unwrap_or_default();
         // Drums and basses stay clear of the room.
         t.reverb = match t.instrument.as_str() {
-            "kitrock" | "dustkit" => 0.08, "kit808" | "bass" | "synbass" | "sub808" | "reese" | "acid" => 0.02,
+            "kitrock" | "dustkit" | "synthkit" => 0.08, "kit808" | "bass" | "synbass" | "sub808" | "reese" | "acid" | "wobblebass" | "growlbass" => 0.02,
             recipe::CUSTOM if t.drums() => 0.08, recipe::CUSTOM if (32..40).contains(&t.gm()) => 0.02, _ => 0.12,
         };
         self.tracks.push(t);
@@ -501,7 +501,7 @@ impl Song {
                 if let Some(l) = a.layers { r.layers = l.iter().map(recipe::layer).collect::<Res<_>>()?; }
                 if r.layers.is_empty() { return Err("Give layers, or an instrument to start from.".into()); }
                 if let Some(n) = a.name { r.name = n; }
-                for (slot, x) in [(&mut r.volume, a.volume), (&mut r.wobble, a.wobble), (&mut r.drive, a.drive), (&mut r.crush, a.crush), (&mut r.noise, a.noise), (&mut r.chorus, a.chorus), (&mut r.low_cut, a.low_cut), (&mut r.high_cut, a.high_cut)] { if let Some(x) = x { *slot = x; } }
+                for (slot, x) in [(&mut r.volume, a.volume), (&mut r.wobble, a.wobble), (&mut r.drive, a.drive), (&mut r.amp, a.amp), (&mut r.crush, a.crush), (&mut r.noise, a.noise), (&mut r.chorus, a.chorus), (&mut r.low_cut, a.low_cut), (&mut r.high_cut, a.high_cut)] { if let Some(x) = x { *slot = x; } }
                 r.mono = a.mono.unwrap_or(r.mono);
                 let r = r.clean()?;
                 let said = r.text();

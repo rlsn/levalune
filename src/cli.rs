@@ -22,6 +22,8 @@ pub fn help_for(t: &Tool) -> String {
             let choice = p["enum"].as_array().map_or(String::new(), |e| format!("one of {}", e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
             let kind = match kind { "array" if p["items"]["type"] == "string" => "names, separated by commas", "array" => "JSON list", "boolean" => "true or false", k => k };
             let _ = writeln!(o, "  {prefix}{k}{} ({kind}) {about}{choice}", if need.contains(&k.as_str()) { "  required" } else { "" });
+            // What each thing in such a list can have, one level further in.
+            if p["items"]["properties"].is_object() && k != "steps" { list(o, &p["items"], &format!("  {prefix}{k}[].")); }
         }
     }
     if t.schema["properties"].as_object().is_some_and(|p| !p.is_empty()) { o.push('\n'); list(&mut o, &t.schema, ""); }

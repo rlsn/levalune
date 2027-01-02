@@ -18,7 +18,8 @@ fn tone(x: &[f32], f: f64) -> f64 {
 #[test] fn instruments_are_in_tune_and_evenly_loud() {
     let mut report = String::new(); let mut bad = vec![];
     std::thread::scope(|s| {
-        let jobs: Vec<_> = INSTRUMENTS.iter().filter(|i| !i.drums).map(|i| s.spawn(move || {
+        let jobs: Vec<_> = // The riser starts quiet and far below its note on purpose.
+            INSTRUMENTS.iter().filter(|i| !i.drums && i.id != "noisesweep").map(|i| s.spawn(move || {
             let mut rows = vec![];
             for p in [i.range.0 + 5, (i.range.0 + i.range.1) / 2, i.range.1 - 6] {
                 let out = mono(&bounce(&one(i.id, &format!("0 4 {p} 95")), 0.0));
