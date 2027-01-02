@@ -1,4 +1,4 @@
-use levalune::{bank, engine::*, instruments::*, song::*};
+use levalune::{bank, engine::*, instruments::*, recipe, song::*};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ fn tone(x: &[f32], f: f64) -> f64 {
         for j in jobs { for (id, p, cents, level, peak) in j.join().unwrap() {
             report += &format!("{id:8} note {p:3}: {cents:+4} cents, {level:6.1} dB, peak {peak:.2}\n");
             // Stacked synths are detuned on purpose, so their strongest pitch wanders by a few more cents.
-            let slack = if matches!(id, "pad" | "strings" | "lead" | "pluck" | "synbass" | "trumpet") { 20 } else { 5 };
+            let slack = if matches!(id, "pad" | "strings" | "lead" | "pluck" | "synbass" | "trumpet") { 20 } else if recipe::built_in(id).is_some() { 30 } else { 5 };
             if cents.abs() > slack { bad.push(format!("{id} {p} is {cents} cents off")); }
             if !(-23.0..=-7.0).contains(&level) { bad.push(format!("{id} {p} is at {level:.1} dB")); }
             if !(0.02..0.9).contains(&peak) { bad.push(format!("{id} {p} peaks at {peak}")); }

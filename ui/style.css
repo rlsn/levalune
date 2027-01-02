@@ -43,7 +43,7 @@ main { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 #stage { position: relative; min-width: 0; min-height: 0; }
 #scroll { position: absolute; inset: 0; overflow: auto; }
 #grid { position: relative; min-height: 100%; }
-.ruler, .track, .add { display: flex; }
+.ruler, .track, .bus, .add { display: flex; }
 .ruler { position: sticky; top: 0; z-index: 5; height: 46px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .corner, .head { position: sticky; left: 0; z-index: 4; width: var(--head); flex: none; background: var(--panel); border-right: 1px solid var(--line); }
 .corner { display: flex; align-items: center; justify-content: space-between; padding: 0 8px; }
@@ -57,6 +57,10 @@ main { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 .brace { position: absolute; bottom: 0; height: 7px; background: #a9aec7; border-radius: 3px; cursor: grab; } .brace.on { background: var(--night); }
 .brace::before, .brace::after { content: ""; position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; } .brace::after { right: 0; }
 .track { height: 68px; border-bottom: 1px solid var(--soft); }
+.bus { height: 68px; border-bottom: 1px solid var(--line); } .bus .head { grid-template: auto auto / 16px minmax(0, 1fr) auto; background: color-mix(in srgb, var(--c) 16%, var(--panel)); } .bus.sel .head { background: color-mix(in srgb, var(--c) 30%, var(--raised)); } .bus .head .vol { grid-column: 1 / 4; }
+.bus .fold { padding: 0; border: 0; background: none; font-size: 15px; line-height: 1; } .bus .lane { background-color: #d9dce7; } .bus .lane i { position: absolute; border-radius: 2px; opacity: .8; pointer-events: none; }
+.in .head { padding-left: 22px; } .in .head::after { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 8px; background: var(--g); } .in .head::before { left: 8px; }
+.off .clip, .off .lane i { opacity: .4; } .track.held .head { background: var(--moon); }
 .head { padding: 6px 8px 5px 14px; display: grid; grid-template: auto auto / 1fr auto; gap: 2px 6px; align-items: center; cursor: default; }
 .head::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--c); }
 .sel .head { background: var(--raised); }
@@ -102,7 +106,7 @@ main { display: grid; grid-template: 1fr auto / minmax(0, 1fr); min-height: 0; }
 #vlabel { position: absolute; left: 0; bottom: 0; width: 74px; height: 58px; border-top: 1px solid var(--line); padding: 5px 7px; font-size: 11px; color: var(--dim); }
 .desk { display: flex; gap: 28px; padding: 14px 16px; overflow: auto; height: 100%; align-items: flex-start; }
 .desk section { flex: none; } .desk h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
-.knob { display: grid; grid-template-columns: 72px 110px 58px; gap: 8px; align-items: center; margin: 5px 0; font-size: 13px; } .knob output { text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); }
+.knob { display: grid; grid-template-columns: 72px 110px 58px; gap: 8px; align-items: center; margin: 5px 0; font-size: 13px; } .knob select { grid-column: 2 / 4; min-width: 0; } .knob output { text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); }
 .desk canvas { display: block; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px; }
 .gr { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; margin: 8px 0; direction: rtl; } .gr i { display: block; height: 100%; background: #c08a1e; width: 100%; transform-origin: right; transform: scaleX(0); }
 

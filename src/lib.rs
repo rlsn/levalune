@@ -18,6 +18,7 @@ pub mod listen;
 pub mod mcp;
 pub mod midi;
 pub mod midi_in;
+pub mod recipe;
 pub mod server;
 pub mod song;
 pub mod synth;

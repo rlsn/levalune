@@ -16,8 +16,10 @@ const HEAD = 212, ROW = 16;
 let S = null, song = null, settings = {}, live = { pos: 0, playing: false, recording: false, counting: false }, stampAt = 0;
 let ppb = 24, track = null, clip = null, tab = null, dragging = false, stale = false, octave = 4, fresh = [], picked = new Set(), clips = new Set(), sel = null, rppb = 60, snap = 0.25, lastDur = 1;
 const inst = (id) => S.instruments.find((i) => i.id === id) || { id, label: 'Missing sound', drums: id.includes(':128:') };
+// What a track plays: an instrument from the list, or a sound made for it.
+const kind = (t) => t?.recipe ? { label: t.recipe.name, drums: t.recipe.drums, recipe: t.recipe } : inst(t?.instrument || '');
 const bar = () => song.timeSig[0] * 4 / song.timeSig[1];
-const T = (id) => song.tracks.find((t) => t.id === id), C = (id) => song.clips.find((c) => c.id === id);
+const T = (id) => song.tracks.find((t) => t.id === id), G = (id) => song.groups.find((g) => g.id === id), members = (g) => song.tracks.filter((t) => t.group === g.id), C = (id) => song.clips.find((c) => c.id === id);
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'], pname = (p) => NAMES[p % 12] + (Math.floor(p / 12) - 1);
 
 // ---- Talking to the app
@@ -51,8 +53,9 @@ function receive(m) {
     if (m.instruments) { S = m; settings = m.settings; live.pos = m.pos; showStatus(); told = ''; showKeys(); }
     const before = new Set(song?.clips.map((c) => c.id));
     song = m.song; S.undo = m.undo; S.redo = m.redo; S.armed = m.armed;
-    if (m.opened) { track = clip = sel = null; picked.clear(); clips.clear(); }
-    if (track && track !== 'master' && !T(track)) track = null;
+    if (m.opened) { track = clip = sel = null; picked.clear(); clips.clear(); heads.clear(); folded.clear(); }
+    for (const id of heads) if (!T(id)) heads.delete(id);
+    if (track && track !== 'master' && !T(track) && !G(track)) track = null;
     if (clip && !C(clip)) { clip = null; picked.clear(); }
     clips = new Set([...clips].filter(C)); if (sel) { sel.tracks = sel.tracks.filter(T); if (!sel.tracks.length) sel = null; }
     if (m.by === 'user' && m.id && C(m.id) && !before.has(m.id)) { clip = m.id; clips = new Set([clip]); sel = null; if (track !== C(m.id).track) { track = C(m.id).track; cmd('arm', { track }); } }
@@ -74,7 +77,8 @@ function receive(m) {
   else if (m.t === 'inputs') { S.inputs = m.inputs; showLive(); }
   else if (m.t === 'note') toast(m.text);
 }
-const land = new Set();
+// Tracks picked by their names, and groups folded away.
+const land = new Set(), heads = new Set(), folded = new Set();
 
 // ---- Drawing
 function render() {
@@ -108,16 +112,45 @@ function timeline() {
   marks.append(...(song.tempo || []).map((t) => el('span', { className: 'tempo', textContent: `${t.gradual ? '→ ' : ''}${Math.round(t.bpm)}`, title: t.gradual ? `Reaches ${t.bpm} BPM here` : `${t.bpm} BPM from here`, style: { left: `${t.at * ppb}px` } })));
   const L = song.loop;
   marks.append(el('div', { className: `brace${L.on ? ' on' : ''}`, title: 'Drag to move, or drag the ends', style: { left: `${L.start * ppb}px`, width: `${(L.end - L.start) * ppb}px` }, onpointerdown: braceDown }));
-  const rows = song.tracks.map((t) => {
+  const rows = song.tracks.flatMap((t, i) => {
     const lane = el('div', { className: 'lane', style: { width: `${width}px` }, ondblclick: (e) => { if (e.target === e.currentTarget) blank(t, e); }, onpointerdown: (e) => { if (e.target === e.currentTarget && !e.button) laneDown(e, t); } });
     gridlines(lane, ppb); lane.append(...song.clips.filter((c) => c.track === t.id).map((c) => drawClip(c)), ...(t.curves || []).map(drawLine));
-    return el('div', { className: `track${track === t.id ? ' sel' : ''}`, 'data-id': t.id, style: { '--c': t.color } }, header(t), lane);
+    const g = t.group && G(t.group), row = el('div', { className: `track${track === t.id ? ' sel' : ''}${heads.has(t.id) ? ' held' : ''}${g ? ' in' : ''}${g?.mute ? ' off' : ''}`, 'data-id': t.id, hidden: !!g && folded.has(g.id), style: { '--c': t.color, '--g': g?.color || 'none' } }, header(t), lane);
+    return g && song.tracks[i - 1]?.group !== g.id ? [busRow(g, width), row] : [row];
   });
   const addRow = el('div', { className: 'add' }, el('div', { className: 'head' }, el('button', { textContent: 'Add instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id }).then((d) => d && choose(d.id))) })));
   g.replaceChildren(
     el('div', { className: 'ruler' }, el('div', { className: 'corner' }, el('button', { className: track === 'master' ? 'on' : '', textContent: 'Mix', title: 'EQ and compression for the whole song', onclick: () => { track = 'master'; tab = 'sound'; render(); } }), el('span', {}, el('button', { textContent: '−', title: 'Zoom out', onclick: () => zoom(1 / 1.4) }), ' ', el('button', { textContent: '+', title: 'Zoom in', onclick: () => zoom(1.4) }))), marks),
     ...rows, addRow, el('div', { id: 'head' }));
   drawRange(); playhead(); land.clear(); if (live.recording) ghost();
+}
+// A group's own row, above its tracks. Folded, it shows where they play.
+function busRow(g, width) {
+  const all = members(g), shut = folded.has(g.id), group = `vol-${g.id}-${Date.now()}`, set = (a, k) => k ? slide('update_group', { group: g.id, ...a }, k) : cmd('update_group', { group: g.id, ...a });
+  const lane = el('div', { className: 'lane', style: { width: `${width}px` }, onpointerdown: (e) => { if (e.button) return; choose(g.id); pickClip(null); sweep(e, e.currentTarget, song.tracks.indexOf(all[0]), (at) => { if (!live.playing) seekTo(Math.floor(at / bar() + 0.02) * bar()); }, all.map((t) => t.id)); } });
+  gridlines(lane, ppb);
+  if (shut) lane.append(...all.flatMap((t, i) => song.clips.filter((c) => c.track === t.id).map((c) => el('i', { style: { left: `${c.start * ppb}px`, width: `${Math.max(3, c.length * ppb - 1)}px`, top: `${5 + i * 58 / all.length}px`, height: `${Math.max(1, 58 / all.length - 2)}px`, background: t.color } }))));
+  lane.append(...(g.curves || []).map(drawLine));
+  return el('div', { className: `bus${track === g.id ? ' sel' : ''}${g.mute ? ' off' : ''}`, 'data-id': g.id, style: { '--c': g.color } },
+    el('div', { className: 'head', onpointerdown: () => { heads.clear(); choose(g.id); } },
+      el('button', { className: 'fold', textContent: shut ? '▸' : '▾', title: shut ? 'Show its tracks' : 'Fold its tracks away', 'aria-label': shut ? 'Show its tracks' : 'Fold its tracks away', 'aria-expanded': !shut, onclick: () => { shut ? folded.delete(g.id) : folded.add(g.id); render(); } }),
+      el('input', { className: 'name', value: g.name, title: `Group of ${all.length} track${all.length === 1 ? '' : 's'}. Click to rename.`, 'aria-label': 'Group name', spellcheck: false, onchange: (e) => set({ name: e.target.value }), onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }),
+      el('div', { className: 'small' },
+        el('button', { className: `m${g.mute ? ' on' : ''}`, textContent: 'M', title: 'Mute the whole group', 'aria-pressed': g.mute, onclick: () => set({ mute: !g.mute }) }),
+        el('button', { className: `s${g.solo ? ' on' : ''}`, textContent: 'S', title: 'Solo: hear only this group', 'aria-pressed': g.solo, onclick: () => set({ solo: !g.solo }) })),
+      el('div', { className: 'vol' }, el('input', { type: 'range', min: -40, max: 6, step: 0.5, value: Math.max(-40, g.volume), title: `Volume ${g.volume} dB`, 'aria-label': 'Group volume', onpointerdown: hold, oninput: (e) => { e.target.title = `Volume ${e.target.value} dB`; set({ volume: +e.target.value <= -40 ? -60 : +e.target.value }, group); } }),
+        el('div', { className: 'meter' }, el('i', { 'data-m': g.id })))), lane);
+}
+// Ctrl adds a track to those picked, Shift takes every one up to it.
+function pickHead(id, all) {
+  if (!heads.size && T(track)) heads.add(track);
+  if (all) { const [a, b] = [song.tracks.indexOf(T(track)), song.tracks.indexOf(T(id))].sort((x, y) => x - y); for (const t of song.tracks.slice(Math.max(a, 0), b + 1)) heads.add(t.id); } else heads.has(id) ? heads.delete(id) : heads.add(id);
+  document.activeElement?.blur?.(); sel = null; clip = null; clips.clear(); marks(); drawer();
+}
+async function makeGroup() {
+  const tracks = heads.size > 1 ? [...heads] : sel?.tracks.length > 1 ? sel.tracks : null; if (!tracks) return toast('Hold Ctrl and click the names of the tracks you want in the group.');
+  const d = await cmd('group_tracks', { tracks: song.tracks.filter((t) => tracks.includes(t.id)).map((t) => t.id) }); if (!d) return;
+  heads.clear(); sel = null; choose(d.id); tab = 'sound'; render(); toast('Grouped. Click its name to rename it.');
 }
 // Settings that change over time show as a line across the track.
 const KNOBS = { volume: ['Volume', -36, 6], pan: ['Left / right', 1, -1], reverb: ['Reverb', 0, 1], delay: ['Echo', 0, 1], low_cut: ['Low cut', 20, 2000], high_cut: ['High cut', 200, 20000] };
@@ -130,8 +163,8 @@ function drawLine(c) {
 }
 function header(t) {
   const group = `vol-${t.id}-${Date.now()}`;
-  return el('div', { className: 'head', onpointerdown: () => choose(t.id) },
-    el('input', { className: 'name', value: t.name, title: `${inst(t.instrument).label}. Click to rename.`, 'aria-label': 'Track name', spellcheck: false, onchange: (e) => cmd('update_track', { track: t.id, name: e.target.value }), onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }),
+  return el('div', { className: 'head', onpointerdown: (e) => { const on = e.target.closest('button, input[type=range]'); if (!on && (e.ctrlKey || e.metaKey || e.shiftKey)) { e.preventDefault(); return pickHead(t.id, e.shiftKey); } if (!on && heads.size) { heads.clear(); marks(); } choose(t.id); } },
+    el('input', { className: 'name', value: t.name, title: `${kind(t).label}. Click to rename.`, 'aria-label': 'Track name', spellcheck: false, onchange: (e) => cmd('update_track', { track: t.id, name: e.target.value }), onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); } }),
     el('div', { className: 'small' },
       t.locked ? el('button', { textContent: '🔒', title: 'Locked: agents leave this track alone. Click to unlock.', onclick: () => cmd('update_track', { track: t.id, locked: false }) }) : null,
       el('button', { className: `m${t.mute ? ' on' : ''}`, textContent: 'M', title: 'Mute', 'aria-pressed': t.mute, onclick: () => cmd('update_track', { track: t.id, mute: !t.mute }) }),
@@ -205,10 +238,10 @@ function levels(m) {
 }
 
 // ---- Timeline editing
-function choose(id) { if (track === id) return; track = id; cmd('arm', { track: id }); document.querySelectorAll('.track').forEach((r) => r.classList.toggle('sel', r.dataset.id === id)); if (clip && C(clip)?.track !== id) { clip = null; if (clips.size < 2) clips.clear(); } drawer(); clipTools(); showLive(); }
-function pickClip(id) { if (clip !== id) picked.clear(); clip = id; clips = new Set(id ? [id] : []); sel = null; if (id) choose(C(id).track); marks(); drawer(); }
+function choose(id) { if (track === id) return; track = id; if (T(id)) cmd('arm', { track: id }); document.querySelectorAll('.track, .bus').forEach((r) => r.classList.toggle('sel', r.dataset.id === id)); if (clip && C(clip)?.track !== id) { clip = null; if (clips.size < 2) clips.clear(); } drawer(); clipTools(); showLive(); }
+function pickClip(id) { heads.clear(); if (clip !== id) picked.clear(); clip = id; clips = new Set(id ? [id] : []); sel = null; if (id) choose(C(id).track); marks(); drawer(); }
 // Shows what is picked, without drawing the timeline again.
-function marks() { document.querySelectorAll('.clip').forEach((n) => n.classList.toggle('pick', clips.has(n.dataset.clip))); drawRange(); clipTools(); tellSelection(); }
+function marks() { document.querySelectorAll('.track').forEach((n) => n.classList.toggle('held', heads.has(n.dataset.id))); document.querySelectorAll('.clip').forEach((n) => n.classList.toggle('pick', clips.has(n.dataset.clip))); drawRange(); clipTools(); tellSelection(); }
 const step = (e) => e.altKey ? 0 : ppb * 1 >= 18 ? 1 : bar();
 const snapTo = (x, s) => s ? Math.round(x / s) * s : x;
 function drag(e, move, up) {
@@ -225,7 +258,7 @@ function clipDown(e, c) {
   const toggle = () => { clips.has(c.id) ? clips.delete(c.id) : clips.add(c.id); sel = null; picked.clear(); clip = clips.has(c.id) ? c.id : [...clips][0] || null; if (clip) choose(C(clip).track); marks(); drawer(); };
   if (e.shiftKey && !edge) return sweep(e, e.currentTarget.parentElement, song.tracks.indexOf(T(c.track)), toggle);
   const node = e.currentTarget, set = edge || !clips.has(c.id) ? [c] : [...clips].map(C), nodes = set.map((x) => document.querySelector(`[data-clip="${x.id}"]`)), row = (id) => song.tracks.findIndex((t) => t.id === id);
-  const first = Math.min(...set.map((x) => x.start)), drums = (t) => t && inst(t.instrument).drums; let len = c.length, by = 0, rows = 0, dup = false;
+  const first = Math.min(...set.map((x) => x.start)), drums = (t) => t && kind(t).drums; let len = c.length, by = 0, rows = 0, dup = false;
   drag(e, (v, dx) => {
     if (edge) { len = Math.max(0.25, snapTo(c.length + dx / ppb, step(v))); node.style.width = `${len * ppb}px`; return; }
     by = Math.max(-first, snapTo(c.start + dx / ppb, step(v)) - c.start); dup = v.ctrlKey || v.metaKey;
@@ -245,13 +278,16 @@ function clipDown(e, c) {
 }
 // The track under a height on the screen, or -1.
 function trackAt(y) { return [...document.querySelectorAll('.track')].findIndex((n) => { const r = n.getBoundingClientRect(); return y >= r.top && y < r.bottom; }); }
+// The same, but a group's row counts as the track below it, and anything past the ends as the first or last.
+function trackNear(y) { const i = [...document.querySelectorAll('.track')].findIndex((n) => { const r = n.getBoundingClientRect(); return r.height && y < r.bottom; }); return i < 0 ? song.tracks.length - 1 : i; }
 // Dragging over empty timeline marks a stretch of bars on one or more tracks. With Shift it can start on a block. A plain click moves the cursor there.
 function laneDown(e, t) { choose(t.id); pickClip(null); sweep(e, e.currentTarget, song.tracks.indexOf(t), (at) => { if (!live.playing) seekTo(Math.floor(at / bar() + 0.02) * bar()); }); }
-function sweep(e, lane, row, click) {
+// A group's lane marks all of its tracks at once.
+function sweep(e, lane, row, click, all) {
   const from = beatAt(e, lane);
   drag(e, (v) => {
-    const to = beatAt(v, lane), over = trackAt(v.clientY), end = over < 0 ? (v.clientY < document.querySelector('.track').getBoundingClientRect().top ? 0 : song.tracks.length - 1) : over;
-    markRange(Math.floor(Math.min(from, to) / bar() + 1e-6) * bar(), Math.ceil(Math.max(from, to) / bar() - 1e-6) * bar(), song.tracks.slice(Math.min(row, end), Math.max(row, end) + 1).map((x) => x.id));
+    const to = beatAt(v, lane), end = trackNear(v.clientY);
+    markRange(Math.floor(Math.min(from, to) / bar() + 1e-6) * bar(), Math.ceil(Math.max(from, to) / bar() - 1e-6) * bar(), all || song.tracks.slice(Math.min(row, end), Math.max(row, end) + 1).map((x) => x.id));
   }, (v, moved) => { if (moved) tellSelection(); else click(from); });
 }
 function markRange(from, to, tracks) {
@@ -260,7 +296,9 @@ function markRange(from, to, tracks) {
 }
 function drawRange() {
   document.querySelectorAll('.range').forEach((n) => n.remove()); if (!sel) return;
-  for (const id of sel.tracks) document.querySelector(`.track[data-id="${id}"] .lane`)?.append(el('div', { className: 'range', style: { left: `${sel.from * ppb}px`, width: `${(sel.to - sel.from) * ppb}px` } }));
+  // Tracks folded away show it on their group.
+  const rows = [...sel.tracks.map((id) => `.track[data-id="${id}"]`), ...song.groups.filter((g) => folded.has(g.id) && members(g).some((t) => sel.tracks.includes(t.id))).map((g) => `.bus[data-id="${g.id}"]`)];
+  for (const r of rows) document.querySelector(`${r} .lane`)?.append(el('div', { className: 'range', style: { left: `${sel.from * ppb}px`, width: `${(sel.to - sel.from) * ppb}px` } }));
 }
 const barsOf = () => ({ from_bar: sel.from / bar() + 1, bars: (sel.to - sel.from) / bar(), tracks: sel.tracks });
 function removePicked() { if (sel) cmd('clear_bars', barsOf()); else if (clips.size > 1) cmd('delete_clips', { clips: [...clips] }); else if (clip) cmd('delete_clip', { clip }); }
@@ -271,7 +309,7 @@ async function duplicate() {
 }
 function blank(t, e) {
   const at = Math.floor((e.clientX - e.currentTarget.getBoundingClientRect().left) / ppb / bar()) * bar();
-  cmd('write_clip', { track: t.id, start: at, bars: 4, notes: [], name: inst(t.instrument).label }).then((d) => { if (d) { pickClip(d.id); tab = 'notes'; render(); } });
+  cmd('write_clip', { track: t.id, start: at, bars: 4, notes: [], name: kind(t).label }).then((d) => { if (d) { pickClip(d.id); tab = 'notes'; render(); } });
 }
 const beatAt = (e, node) => Math.max(0, (e.clientX - node.getBoundingClientRect().left) / ppb);
 function rulerDown(e) {
@@ -308,7 +346,7 @@ async function paste() {
   const b = board, moved = !live.playing && Math.abs(live.pos - b.cursor) > 0.01;
   if (b.notes) {
     const c = clip && C(clip); if (tab !== 'notes' || !c) return toast('Open the block you want these notes in, then paste.');
-    if (inst(T(c.track).instrument).drums !== inst(T(C(b.clip)?.track)?.instrument || T(c.track).instrument).drums) return toast('Drum notes and pitched notes do not mix.');
+    if (kind(T(c.track)).drums !== kind(T(C(b.clip)?.track) || T(c.track)).drums) return toast('Drum notes and pitched notes do not mix.');
     let at = c.id === b.clip ? b.next : 0; if (moved && live.pos >= c.start && live.pos < c.start + c.length) at = (live.pos - c.start) % c.loopLen;
     const add = b.notes.map((n) => ({ ...n, s: n.s + at })).filter((n) => n.s < c.loopLen - 1e-6);
     if (!add.length) return toast('No room left in this block. Click earlier in the ruler, then paste.');
@@ -319,8 +357,8 @@ async function paste() {
   // Music from one track goes to whichever track is selected now, if it is the same kind.
   const from = [...new Set(b.cutting.clips.map((c) => c.track))]; let { clips: cs, curves } = b.cutting;
   if (from.length === 1 && T(track) && track !== from[0]) {
-    const drums = T(from[0]) ? inst(T(from[0]).instrument).drums : b.drums;
-    if (inst(T(track).instrument).drums === drums) { cs = cs.map((c) => ({ ...c, track })); curves = curves.map(([, c]) => [track, c]); }
+    const drums = T(from[0]) ? kind(T(from[0])).drums : b.drums;
+    if (kind(T(track)).drums === drums) { cs = cs.map((c) => ({ ...c, track })); curves = curves.map(([, c]) => [track, c]); }
   }
   if (cs.some((c) => !T(c.track))) return toast('The track this came from is gone. Select another track to paste it on.');
   const at = moved ? live.pos : b.next;
@@ -334,19 +372,20 @@ function braceDown(e) {
 }
 function zoom(f, at) { const sc = $('scroll'), x = at ?? (sc.clientWidth - HEAD) / 2, b = (sc.scrollLeft + x) / ppb; ppb = clamp(ppb * f, 4, 160); render(); sc.scrollLeft = b * ppb - x; }
 function clipTools() {
-  const c = clip && C(clip), n = $('tools'), many = clips.size > 1; n.hidden = !(c || sel || many) || !!tab;
+  const c = clip && C(clip), n = $('tools'), many = clips.size > 1; n.hidden = heads.size < 2 && (!(c || sel || many) || !!tab);
   const b = (text, title, f) => el('button', { textContent: text, title, onclick: f });
+  if (heads.size > 1) { n.replaceChildren(el('span', { textContent: `${heads.size} tracks` }), b('Group', 'Mix them together (Ctrl+G)', makeGroup)); return []; }
   if (sel || many) {
     const x = sel && barsOf(), last = sel && x.from_bar + x.bars - 1, names = sel?.tracks.map((t) => T(t).name), on = sel && (names.length === song.tracks.length && names.length > 1 ? 'every track' : names.length > 2 ? `${names.length} tracks` : names.join(' and '));
     const what = sel ? `${x.bars === 1 ? `Bar ${x.from_bar}` : `Bars ${x.from_bar} to ${last}`} on ${on}` : `${clips.size} blocks`;
-    if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to }))] : []), b('Duplicate', 'Ctrl+D', duplicate), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
+    if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to }))] : []), b('Duplicate', 'Ctrl+D', duplicate), ...(sel?.tracks.length > 1 ? [b('Group tracks', 'Mix these tracks together (Ctrl+G)', makeGroup)] : []), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
       b('Ask your agent', 'Copy a request about just this', () => copy(sel ? `In Levalune, take the bars I selected (${x.from_bar} to ${last} on ${names.join(', ')}) and ` : `In Levalune, take the clips I selected (${[...clips].join(', ')}) and `)));
     if (!c) return [];
   }
   if (!c) return;
   const kids = [b('Edit notes', 'Open the note editor (double-click)', () => { tab = 'notes'; render(); }), b('Duplicate', 'Ctrl+D', () => cmd('duplicate_clip', { clip })), b('Split', 'Cut at the playhead (Ctrl+E)', split), b('Tidy timing', 'Snap every note to the nearest 16th', () => cmd('update_clip', { clip, quantize: 0.25 }))];
   if (c.takes?.length) kids.push(b('‹', 'Previous take', () => cmd('update_clip', { clip, take: (c.take + c.takes.length - 1) % c.takes.length })), el('span', { textContent: `Take ${c.take + 1} of ${c.takes.length}` }), b('›', 'Next take', () => cmd('update_clip', { clip, take: (c.take + 1) % c.takes.length })));
-  if (!inst(T(c.track).instrument).drums) kids.push(b('Build around this', 'Copy a request for your agent about this clip', () => copy(`In Levalune, write parts that accompany the clip "${c.name}" (${c.id}) on ${T(c.track).name}: `)));
+  if (!kind(T(c.track)).drums) kids.push(b('Build around this', 'Copy a request for your agent about this clip', () => copy(`In Levalune, write parts that accompany the clip "${c.name}" (${c.id}) on ${T(c.track).name}: `)));
   kids.push(b('Delete', 'Delete', () => cmd('delete_clip', { clip })));
   if (!tab && !sel && !many) n.replaceChildren(...kids);
   return kids.slice(1);
@@ -355,16 +394,16 @@ function split() { const c = C(clip); if (!c) return; const at = Math.round(live
 
 // ---- Drawer: notes and sound
 function drawer() {
-  const c = clip && C(clip), t = track === 'master' ? null : T(track), open = tab === 'notes' ? !!c : tab === 'sound' && (t || track === 'master');
+  const c = clip && C(clip), t = T(track), g = G(track), open = tab === 'notes' ? !!c : tab === 'sound' && (t || g || track === 'master');
   $('drawer').hidden = !open; if (!open) return;
   for (const b of document.querySelectorAll('[data-tab]')) { b.classList.toggle('on', b.dataset.tab === tab); b.disabled = b.dataset.tab === 'notes' && !c; }
-  $('what').textContent = tab === 'notes' ? `${c.name}, ${T(c.track).name}` : t ? t.name : 'Whole song';
-  tab === 'notes' ? roll(c) : desk(t);
+  $('what').textContent = tab === 'notes' ? `${c.name}, ${T(c.track).name}` : t ? t.name : g ? `${g.name}, ${members(g).length} tracks together` : 'Whole song';
+  tab === 'notes' ? roll(c) : desk(t, g);
 }
-function rowsFor(t) { return inst(t.instrument).drums ? S.drums.map((d) => d.p).sort((a, b) => b - a) : Array.from({ length: 85 }, (_, i) => 108 - i); }
+function rowsFor(t) { return kind(t).drums ? S.drums.map((d) => d.p).sort((a, b) => b - a) : Array.from({ length: 85 }, (_, i) => 108 - i); }
 let rollFor = null;
 function roll(c) {
-  const t = T(c.track), rows = rowsFor(t), drums = inst(t.instrument).drums, old = $('roll'), keep = old && rollFor === c.id ? [old.scrollLeft, old.scrollTop] : null;
+  const t = T(c.track), rows = rowsFor(t), drums = kind(t).drums, old = $('roll'), keep = old && rollFor === c.id ? [old.scrollLeft, old.scrollTop] : null;
   for (const n of c.notes) if (!rows.includes(n.p)) { rows.push(n.p); rows.sort((a, b) => b - a); }
   const at = new Map(rows.map((p, i) => [p, i])), W = c.loopLen * rppb, H = rows.length * ROW;
   $('opts').replaceChildren(el('label', {}, 'Grid ', el('select', { onchange: (e) => { snap = +e.target.value; drawer(); } }, ...[[1, 'Beat'], [0.5, '8th'], [0.25, '16th'], [1 / 3, 'Triplet'], [0.125, '32nd']].map(([v, n]) => el('option', { value: v, textContent: n, selected: v === snap })))), ...clipTools().map((k) => { k.classList.add('plain'); return k; }));
@@ -393,7 +432,7 @@ function mark() { document.querySelectorAll('#cells .note').forEach((n, i) => n.
 function noteDown(e, c, i, nodes, rows, at) {
   if (e.button) return; e.stopPropagation();
   if (e.shiftKey || e.ctrlKey) picked.has(i) ? picked.delete(i) : picked.add(i); else if (!picked.has(i)) picked = new Set([i]);
-  mark(); const n = c.notes[i], r = nodes[i].getBoundingClientRect(), size = r.right - e.clientX < 7, set = [...picked], drums = inst(T(c.track).instrument).drums; let out = null, said = n.p;
+  mark(); const n = c.notes[i], r = nodes[i].getBoundingClientRect(), size = r.right - e.clientX < 7, set = [...picked], drums = kind(T(c.track)).drums; let out = null, said = n.p;
   wire({ t: 'preview', track: c.track, p: n.p, v: n.v });
   drag(e, (v, dx, dy) => {
     const g = v.altKey ? 0 : snap, db = dx / rppb, dr = Math.round(dy / ROW);
@@ -415,8 +454,8 @@ function velDown(e, c, i) {
   if (!picked.has(i)) picked = new Set([i]); mark(); const set = [...picked], bars = document.querySelectorAll('#vels i'); let out = null;
   drag(e, (v, dx, dy) => { out = c.notes.slice(); for (const k of set) { const m = clamp(Math.round(c.notes[k].v - dy / 54 * 127), 1, 127); out[k] = { ...c.notes[k], v: m }; bars[k].style.height = `${m / 127 * 54}px`; } }, () => { if (out) { stale = true; saveNotes(c, out); } });
 }
-function desk(t) {
-  const target = t || song.master, stamp = Date.now(), send = (a, k) => slide(t ? 'update_track' : 'set_master', t ? { track: t.id, ...a } : a, `${k}-${stamp}`);
+function desk(t, g) {
+  const target = t || g || song.master, stamp = Date.now(), [name, who] = t ? ['update_track', { track: t.id }] : g ? ['update_group', { group: g.id }] : ['set_master', {}], send = (a, k) => slide(name, { ...who, ...a }, `${k}-${stamp}`);
   $('opts').replaceChildren();
   const knob = (label, min, max, stepBy, value, show, set, key) => { const o = el('output', { textContent: show(value) }); return el('label', { className: 'knob' }, label, el('input', { type: 'range', min, max, step: stepBy, value, onpointerdown: hold, oninput: (e) => { o.textContent = show(+e.target.value); set(+e.target.value); }, ondblclick: (e) => { e.target.value = key; e.target.dispatchEvent(new Event('input')); }, title: 'Double-click to reset' }), o); };
   const dB = (x) => `${x > 0 ? '+' : ''}${(+x).toFixed(1)} dB`, pct = (x) => `${Math.round(x * 100)}%`, ms = (x) => `${Math.round(x * 1000)} ms`;
@@ -431,17 +470,27 @@ function desk(t) {
   const sw = (on, f) => el('button', { className: on ? 'on' : '', textContent: on ? 'On' : 'Off', onclick: f });
   const parts = [];
   if (t) parts.push(el('section', {}, el('h2', { textContent: 'Track' }),
-    el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: `${inst(t.instrument).label} ▾`, title: 'Change instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('update_track', { track: t.id, instrument: id })) }), el('button', { className: t.locked ? 'on' : '', textContent: t.locked ? 'Locked' : 'Lock', title: 'Keep agents from changing this track', onclick: () => cmd('update_track', { track: t.id, locked: !t.locked }) }), el('button', { textContent: 'Delete track', onclick: () => cmd('delete_track', { track: t.id }) })),
-    knob('Volume', -60, 6, 0.5, t.volume, dB, (v) => send({ volume: v }, 'v'), -6), knob('Left / right', -1, 1, 0.02, t.pan, (x) => Math.abs(x) < 0.01 ? 'Centre' : `${Math.round(Math.abs(x) * 100)}% ${x < 0 ? 'L' : 'R'}`, (v) => send({ pan: v }, 'p'), 0), knob('Reverb', 0, 1, 0.01, t.reverb, pct, (v) => send({ reverb: v }, 'r'), 0.12), knob('Echo', 0, 1, 0.01, t.delay, pct, (v) => send({ delay: v }, 'd'), 0)));
-  else parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
-  parts.push(el('section', {}, el('h2', {}, 'EQ', sw(eq.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), eq: { on: !eq.on } }))), curve, knob('Low', -18, 18, 0.5, eq.low, dB, sEq('low'), 0), knob('Middle', -18, 18, 0.5, eq.mid, dB, sEq('mid'), 0), knob('Middle at', 100, 8000, 50, eq.midFreq, hz, sEq('midFreq'), 1000), knob('High', -18, 18, 0.5, eq.high, dB, sEq('high'), 0),
+    el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: `${kind(t).label} ▾`, title: 'Change instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('update_track', { track: t.id, instrument: id })) }), el('button', { className: t.locked ? 'on' : '', textContent: t.locked ? 'Locked' : 'Lock', title: 'Keep agents from changing this track', onclick: () => cmd('update_track', { track: t.id, locked: !t.locked }) }), el('button', { textContent: 'Delete track', onclick: () => cmd('delete_track', { track: t.id }) })),
+    knob('Volume', -60, 6, 0.5, t.volume, dB, (v) => send({ volume: v }, 'v'), -6), knob('Left / right', -1, 1, 0.02, t.pan, (x) => Math.abs(x) < 0.01 ? 'Centre' : `${Math.round(Math.abs(x) * 100)}% ${x < 0 ? 'L' : 'R'}`, (v) => send({ pan: v }, 'p'), 0), knob('Reverb', 0, 1, 0.01, t.reverb, pct, (v) => send({ reverb: v }, 'r'), 0.12), knob('Echo', 0, 1, 0.01, t.delay, pct, (v) => send({ delay: v }, 'd'), 0),
+    el('label', { className: 'knob' }, 'Group', el('select', { title: 'Mix this track together with others', onchange: async (e) => { const v = e.target.value; if (v === 'new') { const d = await cmd('group_tracks', { tracks: [t.id] }); if (d) { choose(d.id); render(); } } else cmd('update_track', { track: t.id, group: v }); } }, new Option('None', ''), ...song.groups.map((x) => new Option(x.name, x.id, false, x.id === t.group)), new Option('New group', 'new')))));
+  if (t) {
+    // Moving any of these turns the instrument into one of the track's own.
+    const own = kind(t).recipe || {}, made = own.layers || [], make = (k) => (v) => slide('make_instrument', { track: t.id, [k]: v }, `made-${k}-${stamp}`), named = (l) => l.synth ? 'Synth' : inst(l.sound).label;
+    const layers = made.map((l) => ({ ...l })), layer = (i) => (v) => { layers[i].volume = v; slide('make_instrument', { track: t.id, layers }, `made-layers-${stamp}`); };
+    parts.push(el('section', {}, el('h2', {}, 'Sound', el('button', { textContent: 'Save', title: 'Keep this sound in My instruments, for every song', onclick: async () => { const d = await cmd('save_instrument', { track: t.id }); if (d) toast(`${d.text.split('. ')[0]}.`); } })),
+      ...(layers.length > 1 ? layers.map((l, i) => knob(named(l), -60, 12, 0.5, l.volume, dB, layer(i), made[i].volume)) : []),
+      ...[['wobble', 'Wobble'], ['drive', 'Drive'], ['crush', 'Grit'], ['noise', 'Hiss'], ['chorus', 'Chorus']].map(([k, n]) => knob(n, 0, 1, 0.01, own[k] || 0, pct, make(k), 0))));
+  }
+  if (g) parts.push(el('section', {}, el('h2', { textContent: 'Group' }), el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: 'Ungroup', title: 'Its tracks stay; the volume, EQ and compression here go', onclick: () => cmd('ungroup', { group: g.id }) })), knob('Volume', -60, 6, 0.5, g.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
+  else if (!t) parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
+  parts.push(el('section', {}, el('h2', {}, 'EQ', sw(eq.on, () => cmd(name, { ...who, eq: { on: !eq.on } }))), curve, knob('Low', -18, 18, 0.5, eq.low, dB, sEq('low'), 0), knob('Middle', -18, 18, 0.5, eq.mid, dB, sEq('mid'), 0), knob('Middle at', 100, 8000, 50, eq.midFreq, hz, sEq('midFreq'), 1000), knob('High', -18, 18, 0.5, eq.high, dB, sEq('high'), 0),
     // Cuts move in octaves, the way ears hear them.
     knob('Low cut', Math.log2(20), Math.log2(2000), 0.05, Math.log2(eq.lowCut), (x) => x < 4.35 ? 'Off' : hz(2 ** x), (x) => sEq('lowCut')(x < 4.35 ? 20 : Math.round(2 ** x)), Math.log2(20)), knob('High cut', Math.log2(200), Math.log2(20000), 0.05, Math.log2(eq.highCut), (x) => x > 14.25 ? 'Off' : hz(2 ** x), (x) => sEq('highCut')(x > 14.25 ? 20000 : Math.round(2 ** x)), Math.log2(20000))));
-  parts.push(el('section', {}, el('h2', {}, 'Compression', sw(comp.on, () => cmd(t ? 'update_track' : 'set_master', { ...(t ? { track: t.id } : {}), comp: { on: !comp.on } }))), el('div', { className: 'gr', title: 'How much it is turning down right now' }, el('i', { id: 'gr' })), knob('Starts at', -60, 0, 0.5, comp.threshold, dB, sC('threshold'), -20), knob('Amount', 1, 20, 0.1, comp.ratio, (x) => `${(+x).toFixed(1)}:1`, sC('ratio'), 3), knob('Attack', 0.001, 0.2, 0.001, comp.attack, ms, sC('attack'), 0.01), knob('Release', 0.02, 1, 0.01, comp.release, ms, sC('release'), 0.15), knob('Make up', 0, 18, 0.5, comp.makeup, dB, sC('makeup'), 0)));
+  parts.push(el('section', {}, el('h2', {}, 'Compression', sw(comp.on, () => cmd(name, { ...who, comp: { on: !comp.on } }))), el('div', { className: 'gr', title: 'How much it is turning down right now' }, el('i', { id: 'gr' })), knob('Starts at', -60, 0, 0.5, comp.threshold, dB, sC('threshold'), -20), knob('Amount', 1, 20, 0.1, comp.ratio, (x) => `${(+x).toFixed(1)}:1`, sC('ratio'), 3), knob('Attack', 0.001, 0.2, 0.001, comp.attack, ms, sC('attack'), 0.01), knob('Release', 0.02, 1, 0.01, comp.release, ms, sC('release'), 0.15), knob('Make up', 0, 18, 0.5, comp.makeup, dB, sC('makeup'), 0)));
   const moving = [...new Set((target.curves || []).map((c) => c.set))], at = (b) => +(b / bar() + 1).toFixed(2);
   const row = (name, where, remove) => el('div', { className: 'change' }, el('b', { textContent: name }), el('span', { textContent: where }), el('button', { textContent: 'Remove', onclick: remove }));
-  const rows = moving.map((k) => row(KNOBS[k][0], target.curves.filter((c) => c.set === k).map((c) => `bars ${at(c.points[0][0])} to ${at(c.points.at(-1)[0])}`).join(', '), () => cmd('automate', { track: t ? t.id : 'master', setting: k, points: '' })));
-  if (!t && song.tempo?.length) rows.push(row('Tempo', song.tempo.map((c) => `${c.bpm} at bar ${at(c.at)}`).join(', '), () => cmd('set_tempo', { changes: [] })));
+  const rows = moving.map((k) => row(KNOBS[k][0], target.curves.filter((c) => c.set === k).map((c) => `bars ${at(c.points[0][0])} to ${at(c.points.at(-1)[0])}`).join(', '), () => cmd('automate', { track: target.id || 'master', setting: k, points: '' })));
+  if (!t && !g && song.tempo?.length) rows.push(row('Tempo', song.tempo.map((c) => `${c.bpm} at bar ${at(c.at)}`).join(', '), () => cmd('set_tempo', { changes: [] })));
   if (rows.length) parts.push(el('section', {}, el('h2', { textContent: 'Changes during the song' }), ...rows));
   $('pane').replaceChildren(el('div', { className: 'desk' }, ...parts)); draw();
 }
@@ -461,12 +510,12 @@ addEventListener('keydown', (e) => {
   if (typing(e) || !song) return;
   const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
   if (mod && 'cx'.includes(k) && String(getSelection())) return; // text is selected: let the system copy that
-  if (mod) { const f = { c: () => copyPicked(false), x: () => copyPicked(true), v: paste, z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: duplicate, e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } else if (song.clips.length) markRange(0, Math.ceil(song.clips.reduce((m, x) => Math.max(m, x.start + x.length), 0) / bar() - 0.01) * bar(), song.tracks.map((t) => t.id)); } }[k]; if (f) { e.preventDefault(); if (!e.repeat || 'zyv'.includes(k)) f(); } return; }
+  if (mod) { const f = { c: () => copyPicked(false), x: () => copyPicked(true), v: paste, z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: duplicate, g: makeGroup, e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } else if (song.clips.length) markRange(0, Math.ceil(song.clips.reduce((m, x) => Math.max(m, x.start + x.length), 0) / bar() - 0.01) * bar(), song.tracks.map((t) => t.id)); } }[k]; if (f) { e.preventDefault(); if (!e.repeat || 'zyv'.includes(k)) f(); } return; }
   if (e.repeat) { if (k === ' ' || KEYS.includes(k)) e.preventDefault(); return; }
   if (k === ' ') { e.preventDefault(); toggle(); } else if (k === 'r') record(); else if (k === 'h' && !settings.keys) hum(); else if (k === 'q') cmd('set_loop', { on: !song.loop.on });
   else if (settings.keys && (k === 'z' || k === 'x')) { octave = clamp(octave + (k === 'x' ? 1 : -1), 1, 7); buildKeys(); showLive(); }
   else if (k === 'delete' || k === 'backspace') { const c = C(clip); if (c && tab === 'notes' && picked.size) { const left = c.notes.filter((_, i) => !picked.has(i)); picked.clear(); saveNotes(c, left); } else removePicked(); }
-  else if (settings.keys && KEYS.includes(k)) { e.preventDefault(); const i = KEYS.indexOf(k), d = T(S.armed) && inst(T(S.armed).instrument).drums; if (d) { if (DRUMKEYS[i]) press(e.code, DRUMKEYS[i]); } else press(e.code, 12 * (octave + 1) + i); }
+  else if (settings.keys && KEYS.includes(k)) { e.preventDefault(); const i = KEYS.indexOf(k), d = T(S.armed) && kind(T(S.armed)).drums; if (d) { if (DRUMKEYS[i]) press(e.code, DRUMKEYS[i]); } else press(e.code, 12 * (octave + 1) + i); }
 });
 addEventListener('keyup', (e) => lift(e.code));
 addEventListener('blur', () => [...downNow.keys()].forEach(lift));
@@ -475,9 +524,9 @@ function record() { if (live.recording) return cmd('stop'); if (!S.armed) return
 // Hums go on the selected track, or on a new piano if that one is for drums.
 async function hum() {
   if (live.recording) return cmd('stop');
-  let t = T(S.armed); if (!t || inst(t.instrument).drums) { const d = await cmd('add_track', { instrument: 'piano', name: 'Hummed tune' }); if (!d) return; await cmd('arm', { track: d.id }); track = d.id; }
+  let t = T(S.armed); if (!t || kind(t).drums) { const d = await cmd('add_track', { instrument: 'piano', name: 'Hummed tune' }); if (!d) return; await cmd('arm', { track: d.id }); track = d.id; }
   recStart = Math.floor(live.pos / bar() + 1e-6) * bar(); fresh = [];
-  if (await cmd('hum', { track: track && track !== 'master' && T(track) && !inst(T(track).instrument).drums ? track : S.armed })) toast(settings.hum_song ? 'Hum along. Press Hum again when you are done.' : 'Hum along with the click. The song stays quiet so the microphone hears only you.');
+  if (await cmd('hum', { track: track && track !== 'master' && T(track) && !kind(T(track)).drums ? track : S.armed })) toast(settings.hum_song ? 'Hum along. Press Hum again when you are done.' : 'Hum along with the click. The song stays quiet so the microphone hears only you.');
 }
 function showVoice() {
   const on = live.recording && !!live.voice; $('hum').classList.toggle('on', on); if (!on) return showLive();
@@ -508,7 +557,8 @@ function instruments(anchor, f) {
   const fill = (q) => {
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length) { const hits = S.instruments.filter((i) => { const t = `${i.label} ${i.family || ''} ${i.about || ''} ${i.pack || ''}`.toLowerCase(); return words.every((w) => t.includes(w)); }).slice(0, 60); return list.replaceChildren(...(hits.length ? hits.map((i) => row(i, i.pack ? `Recorded, ${i.family}` : i.about.split(';')[0])) : [el('p', { textContent: 'Nothing by that name.' })])); }
-    list.replaceChildren(...S.instruments.filter((i) => !i.pack).map((i) => row(i, i.about.split(';')[0])), ...packs.flatMap((p) => { const all = S.instruments.filter((i) => i.pack === p && (i.drums || i.id.split(':')[1] === '0')), fam = [...new Set(all.map((i) => i.family))]; return [el('h3', { textContent: `Recorded: ${p}` }), ...fam.map((n) => group(n, all.filter((i) => i.family === n)))]; }), el('h3', { textContent: 'More sounds' }), item('Add a sound pack', 'Any SoundFont file, ending in .sf2', () => $('pack').click()));
+    const mine = S.instruments.filter((i) => i.mine);
+    list.replaceChildren(...(mine.length ? [el('h3', { textContent: 'My instruments' }), ...mine.map((i) => el('div', { className: 'version' }, row(i), el('button', { className: 'x', textContent: 'Remove', title: 'Songs that use it keep their own copy', onclick: async () => { if (await cmd('forget_instrument', { name: i.label })) instruments(anchor, f); } }))), el('h3', { textContent: 'Built in' })] : []), ...S.instruments.filter((i) => !i.pack && !i.mine).map((i) => row(i, i.about.split(';')[0])), ...packs.flatMap((p) => { const all = S.instruments.filter((i) => i.pack === p && (i.drums || i.id.split(':')[1] === '0')), fam = [...new Set(all.map((i) => i.family))]; return [el('h3', { textContent: `Recorded: ${p}` }), ...fam.map((n) => group(n, all.filter((i) => i.family === n)))]; }), el('h3', { textContent: 'More sounds' }), item('Add a sound pack', 'Any SoundFont file, ending in .sf2', () => $('pack').click()));
   };
   fill(''); menu(anchor, find, list); find.focus();
 }
@@ -565,7 +615,7 @@ addEventListener('dragover', (e) => e.preventDefault()); addEventListener('drop'
 document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { tab = b.dataset.tab; render(); }; }); $('shut').onclick = () => { tab = null; render(); };
 $('scroll').addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - $('scroll').getBoundingClientRect().left - HEAD); } }, { passive: false });
 $('grid').addEventListener('pointerdown', (e) => { const lane = [...document.querySelectorAll('.lane')].at(-1); if (e.button || !lane || !['grid', 'add'].some((n) => e.target.id === n || e.target.className === n)) return; pickClip(null); sweep(e, lane, song.tracks.length - 1, () => {}); });
-$('grid').addEventListener('dblclick', (e) => { const h = e.target.closest('.track .head'); if (h && !e.target.closest('input, button')) { tab = 'sound'; render(); } });
+$('grid').addEventListener('dblclick', (e) => { const h = e.target.closest('.head'); if (h?.closest('.track, .bus') && !e.target.closest('input, button')) { tab = 'sound'; render(); } });
 addEventListener('resize', render);
 $('starters').append(...[['piano', 'Piano'], ['guitar', 'Guitar'], ['pad', 'Pad'], ['bass', 'Bass guitar'], ['kit808', '808 drums'], ['kitrock', 'Rock drums']].map(([id, n]) => el('button', { textContent: n, onclick: () => cmd('add_track', { instrument: id }) })), el('button', { textContent: 'More instruments', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id })) }), el('button', { textContent: 'Hum a tune', onclick: hum }), el('button', { textContent: 'Import MIDI', onclick: () => $('file').click() }));
 buildKeys(); connect(); follow();

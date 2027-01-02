@@ -1,4 +1,6 @@
 //! EQ, compressor, reverb, delay and the limiter on the master.
+use crate::bank::Rng;
+use crate::recipe::Recipe;
 use crate::song::{Comp, Eq};
 use std::f32::consts::PI;
 
@@ -56,7 +58,8 @@ impl EqFx {
 #[derive(Default)]
 pub struct CompFx { env: f32, gain: f32, pub reduction: f32 }
 impl CompFx {
-    pub fn run(&mut self, c: &Comp, rate: f32, buf: &mut [Frame]) {
+    /// Returns the gain it began with and how much that changed with each frame, to treat another sound the same way.
+    pub fn run(&mut self, c: &Comp, rate: f32, buf: &mut [Frame]) -> (f32, f32) {
         let target = if c.on {
             let peak = buf.iter().fold(1e-6f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
             let over = 20.0 * peak.log10() - c.threshold as f32;
@@ -69,8 +72,89 @@ impl CompFx {
         self.reduction = self.env;
         let goal = db(if c.on { c.makeup as f32 } else { 0.0 } - self.env);
         if self.gain == 0.0 { self.gain = goal; }
-        let step = (goal - self.gain) / buf.len() as f32;
+        let (was, step) = (self.gain, (goal - self.gain) / buf.len() as f32);
         for f in buf { self.gain += step; f[0] *= self.gain; f[1] *= self.gain; }
+        (was, step)
+    }
+}
+
+/// What a layered instrument does to all of its notes together.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Character { wobble: f32, drive: f32, crush: f32, noise: f32, chorus: f32, gain: f32, cuts: [f32; 2] }
+impl Default for Character { fn default() -> Self { Character { wobble: 0.0, drive: 0.0, crush: 0.0, noise: 0.0, chorus: 0.0, gain: 1.0, cuts: [20.0, 20000.0] } } }
+impl Character {
+    pub fn of(r: &Recipe) -> Self { Character { wobble: r.wobble as f32, drive: r.drive as f32, crush: r.crush as f32, noise: r.noise as f32, chorus: r.chorus as f32, gain: db(r.volume as f32), cuts: [r.low_cut as f32, r.high_cut as f32] } }
+    fn list(&self) -> [f32; 7] { [self.drive, self.crush, self.noise, self.chorus, self.gain, self.cuts[0].ln(), self.cuts[1].ln()] }
+}
+/// Makes that character. None of it holds the sound back: wobble bends the notes themselves, and chorus only adds to them.
+pub struct CharacterFx { now: Option<[f32; 7]>, turn: [f32; 4], held: f32, hold: Frame, cuts: [Biquad; 2], line: Vec<Frame>, at: usize, air: f32, rng: Rng, hiss: [Frame; 2], pop: f32 }
+impl Default for CharacterFx { fn default() -> Self { CharacterFx { now: None, turn: [0.0; 4], held: 1.0, hold: [0.0; 2], cuts: [Biquad::default(); 2], line: vec![[0.0; 2]; 4096], at: 0, air: 0.0, rng: Rng(0x2545F491), hiss: [[0.0; 2]; 2], pop: 0.0 } } }
+impl CharacterFx {
+    /// How far off pitch a worn tape runs at this moment, in semitones.
+    pub fn wow(&mut self, c: &Character, n: usize, rate: f32) -> f32 {
+        if c.wobble <= 0.0 { return 0.0; }
+        for (t, hz) in self.turn.iter_mut().zip([0.43, 1.13, 6.7]) { *t = (*t + hz * n as f32 / rate).fract(); }
+        let s = |i: usize| (2.0 * PI * self.turn[i]).sin();
+        c.wobble * (0.22 * s(0) + 0.12 * s(1) + 0.045 * s(2))
+    }
+    /// `sounding` says whether any note is, since hiss comes and goes with the playing.
+    pub fn run(&mut self, c: &Character, sounding: bool, rate: f32, buf: &mut [Frame]) {
+        if *c == Character::default() && self.now.is_none() { return; }
+        let goal = c.list();
+        let now = self.now.get_or_insert(goal);
+        for (a, b) in now.iter_mut().zip(goal) { *a += (b - *a) * 0.12; if (b - *a).abs() < 1e-3 { *a = b; } }
+        let [drive, crush, noise, chorus, gain, low, high] = *now;
+        if *c == Character::default() && *now == goal { self.now = None; self.air = 0.0; return; }
+        if drive > 0.0 {
+            let g = 1.0 + 14.0 * drive * drive; let back = 1.0 / g.powf(0.7);
+            for f in buf.iter_mut() { for x in f { *x = (*x * g).tanh() * back; } }
+        }
+        if crush > 0.0 {
+            // Fewer samples a second and fewer steps of loudness, like an early sampler.
+            let (step, levels) = (2f32.powf(-3.3 * crush) * (48000.0 / rate).min(1.0), 2f32.powf(12.0 - 6.5 * crush));
+            for f in buf.iter_mut() {
+                self.held += step;
+                if self.held >= 1.0 { self.held -= 1.0; self.hold = f.map(|x| (x * levels).round() / levels); }
+                *f = self.hold;
+            }
+        }
+        self.cuts[0].set(3, rate, low.exp(), 0.0); self.cuts[1].set(4, rate, high.exp(), 0.0);
+        for b in &mut self.cuts { b.run(buf); }
+        if chorus > 0.0 {
+            let (n, wet) = (self.line.len(), chorus * 0.75);
+            self.turn[3] = (self.turn[3] + 0.55 * buf.len() as f32 / rate).fract();
+            let far = [0.0, 0.25].map(|o| ((0.010 + 0.0032 * (2.0 * PI * (self.turn[3] + o)).sin()) * rate).min(n as f32 - 2.0));
+            // The taps move evenly through the chunk, from where the last one left them.
+            let was = [0.0, 0.25].map(|o| ((0.010 + 0.0032 * (2.0 * PI * (self.turn[3] + o - 0.55 * buf.len() as f32 / rate)).sin()) * rate).min(n as f32 - 2.0));
+            let len = buf.len() as f32;
+            for (i, f) in buf.iter_mut().enumerate() {
+                self.line[self.at] = *f;
+                let k = (i + 1) as f32 / len;
+                for c in 0..2 {
+                    let r = (self.at + n) as f32 - (was[c] + (far[c] - was[c]) * k);
+                    let (j, t) = (r as usize, r.fract());
+                    let (a, b) = (self.line[j % n][c], self.line[(j + 1) % n][c]);
+                    f[c] = (f[c] + (a + (b - a) * t) * wet) / (1.0 + 0.45 * wet);
+                }
+                self.at = (self.at + 1) % n;
+            }
+        }
+        if noise > 0.0 {
+            let (to, secs) = if sounding { (1.0, 0.04) } else { (0.0, 0.3) };
+            let (slow, hiss, often, dust) = (1.0 - (-1.0 / (secs * rate)).exp(), 0.07 * noise.powf(1.5), 9.0 * noise / rate, 0.16 * noise);
+            for f in buf.iter_mut() {
+                self.air += (to - self.air) * slow;
+                // Specks of dust land on both sides at once; hiss is different in each ear.
+                if self.rng.next() < often { self.pop += self.rng.noise() * dust * self.rng.next(); }
+                for c in 0..2 {
+                    let w = self.rng.noise();
+                    self.hiss[0][c] += 0.45 * (w - self.hiss[0][c]); self.hiss[1][c] += 0.05 * (self.hiss[0][c] - self.hiss[1][c]);
+                    f[c] += ((self.hiss[0][c] - self.hiss[1][c]) * hiss + self.pop) * self.air;
+                }
+                self.pop *= 0.82;
+            }
+        }
+        if gain != 1.0 { for f in buf.iter_mut() { f[0] *= gain; f[1] *= gain; } }
     }
 }
 

@@ -5,7 +5,7 @@ use crate::engine::{Engine, Msg, Played, Shared, Slots, bounce, wav};
 use crate::song::{By, Done, Note, Res, Song};
 use crate::history::{self, write};
 use crate::hum::{self, Ear};
-use crate::{MAX_TRACKS, fonts, midi, theory};
+use crate::{MAX_TRACKS, fonts, midi, recipe, theory};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -134,6 +134,7 @@ impl App {
     pub fn new(dir: PathBuf) -> Arc<App> {
         let _ = std::fs::create_dir_all(&dir);
         fonts::scan(&dir.join("sounds"));
+        recipe::scan(&dir.join("instruments"));
         let settings: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = Arc::new(App {
             shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), opening: Mutex::default(), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
@@ -290,6 +291,24 @@ impl App {
             "save_version" => { let v = self.save_version(a["name"].as_str(), who(group))?; Ok(Done { text: format!("Saved this as the version \"{}\".", v.1), id: Some(v.0) }) }
             "open_version" => self.open_version(a["id"].as_str().unwrap_or(""), by, group),
             "delete_version" => { if by != By::User { return Err("Only the user can delete a version.".into()); } let file = self.inner().file.clone(); history::delete_version(&self.dir, &file, a["id"].as_str().unwrap_or(""))?; ok("Deleted that version.") }
+            "save_instrument" => {
+                let r = {
+                    let i = self.inner();
+                    let want = a["track"].as_str().unwrap_or("");
+                    let t = i.song.tracks.iter().find(|t| t.id == want).or_else(|| i.song.tracks.iter().find(|t| t.name.eq_ignore_ascii_case(want))).ok_or(format!("No track \"{want}\"."))?;
+                    t.recipe.as_deref().cloned().or_else(|| recipe::Recipe::of(&t.instrument)).ok_or("That track's sound is missing, so it cannot be saved.")?
+                };
+                let r = match a["name"].as_str() { Some(n) => recipe::Recipe { name: n.into(), ..r }, None => r }.clean()?;
+                let name = recipe::keep(&self.dir.join("instruments"), r, a["replace"] == true)?;
+                self.tell(json!({ "t": "sounds", "instruments": instruments() }));
+                Ok(Done { text: format!("Saved \"{name}\" in My instruments, for every song. Its id is {}{name}.", recipe::MINE), id: Some(format!("{}{name}", recipe::MINE)) })
+            }
+            "forget_instrument" => {
+                if by != By::User { return Err("Only the user can remove a saved instrument.".into()); }
+                recipe::forget(&self.dir.join("instruments"), a["name"].as_str().unwrap_or(""))?;
+                self.tell(json!({ "t": "sounds", "instruments": instruments() }));
+                ok("Removed. Songs that use it keep their own copy.")
+            }
             "arm" => {
                 let mut i = self.inner();
                 if i.rec.is_some() { return ok("Recording."); } // the instrument stays put until the take is done
@@ -331,7 +350,7 @@ impl App {
         }
         let track = i.armed.clone().ok_or("Pick a track to record on first.")?;
         let humming = hum.is_some();
-        if humming && i.song.tracks.iter().any(|t| t.id == track && crate::instruments::is_drums(&t.instrument)) { return Err("A drum track cannot sing. Pick or add an instrument for your tune first.".into()); }
+        if humming && i.song.tracks.iter().any(|t| t.id == track && t.drums()) { return Err("A drum track cannot sing. Pick or add an instrument for your tune first.".into()); }
         let (bar, l) = (i.song.bar(), i.song.looping);
         let start = if l.on { l.start } else { (i.cue / bar + 1e-6).floor() * bar };
         i.rec = Some(Recording { track: track.clone(), start, cycle: l.on.then_some(l.end - l.start), events: vec![], hum });
@@ -402,7 +421,8 @@ impl App {
         if i.was_playing && !playing && i.rec.is_none() { self.shared.send(Msg::Seek(i.cue)); } // reached the end by itself
         i.was_playing = playing;
         if self.clients.load(Relaxed) == 0 { return; }
-        let levels: Vec<Value> = i.song.tracks.iter().filter_map(|t| { let s = i.slots.slot(&t.id)?; Some(json!([t.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) }).collect();
+        let levels: Vec<Value> = i.song.tracks.iter().filter_map(|t| { let s = i.slots.slot(&t.id)?; Some(json!([t.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) })
+            .chain(i.song.groups.iter().filter_map(|g| { let s = i.slots.meter(&g.id)?; Some(json!([g.id, r3(self.shared.level(s)), r3(f32::from_bits(self.shared.squeeze[s].load(Relaxed)))])) })).collect();
         let master = [r3(self.shared.level(MAX_TRACKS)), r3(f32::from_bits(self.shared.squeeze[MAX_TRACKS].load(Relaxed)))];
         // Silence needs no updates, except to say that something has just started or stopped.
         let now = (playing, i.rec.is_some());
@@ -424,6 +444,7 @@ impl App {
         if self.clients.load(Relaxed) == 0 { o += ". Levalune's window is closed, so the user is not watching"; }
         let sel = &i.selected;
         if let Some(t) = sel.track.as_ref().and_then(|s| i.song.tracks.iter().find(|t| t.id == *s)) { o += &format!(". Selected track: {} \"{}\"", t.id, t.name); }
+        if let Some(g) = sel.track.as_ref().and_then(|s| i.song.groups.iter().find(|g| g.id == *s)) { o += &format!(". Selected group: {} \"{}\"", g.id, g.name); }
         let blocks: Vec<String> = i.song.clips.iter().filter(|c| sel.clips.contains(&c.id) || sel.clip.as_ref() == Some(&c.id)).map(|c| format!("{} \"{}\"", c.id, c.name)).collect();
         if let Some((a, b)) = sel.range {
             let names: Vec<String> = i.song.tracks.iter().filter(|t| sel.tracks.contains(&t.id)).map(|t| format!("{} \"{}\"", t.id, t.name)).collect();
@@ -605,13 +626,15 @@ impl App {
         let song = self.song();
         if song.clips.is_empty() { return Err("There is nothing to export yet.".into()); }
         let mut name = song.title.clone();
-        let track = track.map(|t| song.tracks.iter().find(|x| x.id == t || x.name.eq_ignore_ascii_case(t)).ok_or("That track doesn't exist.")).transpose()?;
-        if let Some(t) = track { name = format!("{name} - {}", t.name); }
+        // One track, or a whole group.
+        let part = |t: &str| song.tracks.iter().find(|x| x.id == t || x.name.eq_ignore_ascii_case(t)).map(|x| (&x.id, &x.name)).or_else(|| song.groups.iter().find(|x| x.id == t || x.name.eq_ignore_ascii_case(t)).map(|x| (&x.id, &x.name)));
+        let track = track.map(|t| part(t).ok_or("That track doesn't exist.")).transpose()?;
+        if let Some(t) = track { name = format!("{name} - {}", t.1); }
         let name: String = name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect();
         let name = name.trim().trim_end_matches('.');
         let (ext, data) = match what {
-            "midi" => ("mid", midi::write(&song, track.map(|t| t.id.as_str()))),
-            "wav" => ("wav", wav(&bounce(&match track { Some(t) => song.only(&t.id), None => song.clone() }, 3.0))),
+            "midi" => ("mid", midi::write(&song, track.map(|t| t.0.as_str()))),
+            "wav" => ("wav", wav(&bounce(&match track { Some(t) => song.only(t.0), None => song.clone() }, 3.0))),
             _ => return Err("Export either midi or wav.".into()),
         };
         let (dir, name) = match to {
@@ -630,9 +653,10 @@ impl App {
 /// The author of a change: an agent's key, or "" for the user.
 fn who(group: Option<&str>) -> &str { group.filter(|g| g.contains('#')).and_then(|g| g.split('#').next()).unwrap_or("") }
 fn r3(x: f32) -> f64 { (x as f64 * 1000.0).round() / 1000.0 }
-/// Every instrument, built-in ones first, for the window's menu.
+/// Every instrument, the user's own and the built-in ones first, for the window's menu.
 fn instruments() -> Value {
-    let mut v: Vec<Value> = crate::instruments::INSTRUMENTS.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "about": x.about })).collect();
+    let mut v: Vec<Value> = recipe::saved().iter().map(|r| json!({ "id": format!("{}{}", recipe::MINE, r.name), "label": r.name, "drums": r.drums, "about": "saved by you", "mine": true })).collect();
+    v.extend(crate::instruments::INSTRUMENTS.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "about": x.about, "recipe": recipe::built_in(x.id) })));
     for (_, pack, list) in fonts::packs() { v.extend(list.iter().map(|x| json!({ "id": x.id, "label": x.label, "drums": x.drums, "pack": pack, "family": fonts::family(x) }))); }
     v.into()
 }

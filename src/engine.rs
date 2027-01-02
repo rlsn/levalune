@@ -7,29 +7,55 @@ use crate::change::{Curve, Knob, Tempo, value};
 use crate::fx::*;
 use crate::fonts;
 use crate::instruments::{self, Instrument};
-use crate::song::{Bend, Comp, Eq, Note, Song};
-use crate::synth::Voice;
+use crate::song::{Bend, Comp, Eq, Note, Song, Track};
+use crate::recipe::{self, LAYERS, Recipe};
+use crate::synth::{CHUNK, PLAIN, Patch, Shape, Voice};
 use crossbeam_queue::ArrayQueue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-const CHUNK: usize = 32;
-const VOICES: usize = 32;
+/// Enough for two hands on an instrument of several layers.
+const VOICES: usize = 64;
 
 /// The song boiled down to what playback needs.
-pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub master: (f32, Eq, Comp, Vec<Curve>) }
-pub struct Strip { pub slot: usize, sound: Sound, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
-/// What a track plays with: a built-in instrument, or a recorded one with its samples.
+pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub buses: Vec<Bus>, pub master: (f32, Eq, Comp, Vec<Curve>) }
+/// A group, which its tracks play into.
+pub struct Bus { pub slot: usize, volume: f64, eq: Eq, comp: Comp, curves: Vec<Curve> }
+pub struct Strip { pub slot: usize, bus: Option<usize>, sound: Sound, character: Character, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
+/// What a track plays with: usually one sound, or a few played as one.
 #[derive(Clone, Copy)]
-pub struct Sound { pub inst: &'static Instrument, pub preset: Option<&'static fonts::Preset> }
+pub struct Sound { parts: [Option<Part>; LAYERS], mono: bool }
 impl Sound {
-    fn of(id: &str) -> Sound {
+    fn of(t: &Track) -> (Sound, Character) {
+        let Some(r) = t.recipe.as_deref().or_else(|| recipe::built_in(&t.instrument)) else { return (Sound { parts: [Some(Part::of(&t.instrument)), None, None, None], mono: false }, Character::default()) };
+        (Sound::layered(r), Character::of(r))
+    }
+    fn layered(r: &Recipe) -> Sound {
+        let mut parts = [None; LAYERS];
+        for (i, (slot, l)) in parts.iter_mut().zip(&r.layers).enumerate() {
+            let mut p = Part::of(if l.synth.is_some() { "lead" } else { &l.sound });
+            p.patch = l.synth.as_ref().map(Patch::of);
+            // A drum's number says which drum it is, so a kit is tuned rather than moved.
+            p.up = if r.drums { 0 } else { l.transpose.round() as i32 };
+            let g = gains(true, l.volume, l.pan);
+            p.shape = Shape { plain: false, layer: i as u8, gain: g, tune: (l.transpose - p.up as f64) as f32, attack: l.attack.map(|x| x as f32), release: l.release.map(|x| x as f32), low_cut: l.low_cut as f32, high_cut: l.high_cut as f32 };
+            *slot = Some(p);
+        }
+        Sound { parts, mono: r.mono }
+    }
+}
+/// One layer: a built-in instrument, a recorded one with its samples, or a synth made from scratch.
+#[derive(Clone, Copy)]
+struct Part { inst: &'static Instrument, preset: Option<&'static fonts::Preset>, patch: Option<Patch>, up: i32, shape: Shape }
+impl Part {
+    fn of(id: &str) -> Part {
+        let part = |inst, preset| Part { inst, preset, patch: None, up: 0, shape: PLAIN };
         let (inst, preset) = (instruments::instrument_or_missing(id), fonts::preset(id));
         // Without its pack, a recorded instrument falls back to the nearest built-in one.
-        if preset.is_none() && fonts::is_pack_id(id) { let near = if inst.drums { "kitrock" } else { instruments::for_program(inst.gm) }; return Sound { inst: instruments::instrument(near).unwrap(), preset }; }
-        Sound { inst, preset }
+        if preset.is_none() && fonts::is_pack_id(id) { let near = if inst.drums { "kitrock" } else { instruments::for_program(inst.gm) }; return part(instruments::instrument(near).unwrap(), None); }
+        part(inst, preset)
     }
 }
 fn gains(on: bool, volume: f64, pan: f64) -> [f32; 2] {
@@ -45,31 +71,39 @@ fn eq_at(eq: &Eq, curves: &[Curve], beat: f64) -> Eq {
     e
 }
 
-/// Gives each track a channel strip and keeps it there for as long as the track exists.
+/// Gives each track a channel strip, and each group a bus, and keeps it there for as long as the track or group exists.
 #[derive(Default)]
-pub struct Slots(HashMap<String, usize>);
+pub struct Slots(HashMap<String, usize>, HashMap<String, usize>);
+/// Where the meters of the groups start, after those of the tracks and the master.
+pub const BUSES: usize = MAX_TRACKS + 1;
+fn seat(taken: &mut HashMap<String, usize>, id: &str) -> Option<usize> { let s = taken.get(id).copied().or_else(|| (0..MAX_TRACKS).find(|s| !taken.values().any(|v| v == s)))?; taken.insert(id.into(), s); Some(s) }
 impl Slots {
     pub fn plan(&mut self, song: &Song) -> Plan {
         self.0.retain(|id, _| song.tracks.iter().any(|t| t.id == *id));
-        let solo = song.tracks.iter().any(|t| t.solo);
+        self.1.retain(|id, _| song.groups.iter().any(|g| g.id == *id));
+        let solo = song.tracks.iter().any(|t| t.solo) || song.groups.iter().any(|g| g.solo);
         // A line that runs to the end of the song stays where it stopped, so a fade-out does not come back in the last echoes.
         let hold = |c: &Vec<Curve>| -> Vec<Curve> { c.iter().cloned().map(|mut c| { if let Some(l) = c.points.last().copied().filter(|l| l.0 >= song.end() - 0.01) { c.points.push((1e9, l.1)); } c }).collect() };
         let strips = song.tracks.iter().filter_map(|t| {
-            let slot = self.0.get(&t.id).copied().or_else(|| (0..MAX_TRACKS).find(|s| !self.0.values().any(|v| v == s)))?;
-            self.0.insert(t.id.clone(), slot);
-            let on = !t.mute && (!solo || t.solo);
+            let (slot, group) = (seat(&mut self.0, &t.id)?, song.group(t));
+            let bus = group.and_then(|g| seat(&mut self.1, &g.id));
+            let on = !song.muted(t) && (!solo || t.solo || group.is_some_and(|g| g.solo));
+            let (sound, character) = Sound::of(t);
             Some(Strip {
-                slot, sound: Sound::of(&t.instrument), on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
+                slot, bus, sound, character, on, volume: t.volume, pan: t.pan, gain: gains(on, t.volume, t.pan), curves: hold(&t.curves),
                 eq: t.eq.clone(), comp: t.comp.clone(), reverb: t.reverb as f32, delay: t.delay as f32, notes: song.track_notes(&t.id),
             })
         }).collect();
+        let buses = song.groups.iter().filter_map(|g| Some(Bus { slot: *self.1.get(&g.id)?, volume: g.bus.volume, eq: g.bus.eq.clone(), comp: g.bus.comp.clone(), curves: hold(&g.bus.curves) })).collect();
         Plan {
-            tempo: song.tempo(), bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips,
+            tempo: song.tempo(), bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips, buses,
             // Tracks start at -6 dB to leave room for more; bring the finished mix back up. The limiter catches the rest.
             master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone(), hold(&song.master.curves)),
         }
     }
     pub fn slot(&self, id: &str) -> Option<usize> { self.0.get(id).copied() }
+    /// Where a group's level is kept.
+    pub fn meter(&self, group: &str) -> Option<usize> { self.1.get(group).map(|s| BUSES + s) }
 }
 
 pub enum Msg {
@@ -91,7 +125,7 @@ pub struct Shared {
     /// Which beat was being heard at which moment, noted all through a recording so a microphone can be lined up with the song.
     pub marks: ArrayQueue<(Instant, f64)>,
     pos: AtomicU64, pub playing: AtomicBool, pub recording: AtomicBool, pub counting: AtomicBool,
-    levels: [AtomicU32; MAX_TRACKS + 1], pub squeeze: [AtomicU32; MAX_TRACKS + 1],
+    levels: [AtomicU32; BUSES + MAX_TRACKS], pub squeeze: [AtomicU32; BUSES + MAX_TRACKS],
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -109,17 +143,21 @@ impl Shared {
     fn peak(&self, slot: usize, x: f32) { if x > f32::from_bits(self.levels[slot].load(Relaxed)) { self.levels[slot].store(x.to_bits(), Relaxed); } }
 }
 
-struct Channel { voices: [Voice; VOICES], eq: EqFx, comp: CompFx, gain: [f32; 2], quiet: bool,
+struct Channel { voices: [Voice; VOICES], character: CharacterFx, eq: EqFx, comp: CompFx, gain: [f32; 2], quiet: bool,
     /// Woken from silence, so its level is set at once instead of gliding: a glide would blunt the attack.
     woken: bool, cursor: usize }
-impl Default for Channel { fn default() -> Self { Channel { voices: std::array::from_fn(|_| Voice::default()), eq: EqFx::default(), comp: CompFx::default(), gain: [0.0; 2], quiet: true, woken: false, cursor: 0 } } }
+impl Default for Channel { fn default() -> Self { Channel { voices: std::array::from_fn(|_| Voice::default()), character: CharacterFx::default(), eq: EqFx::default(), comp: CompFx::default(), gain: [0.0; 2], quiet: true, woken: false, cursor: 0 } } }
+
+/// What a group needs to remember, and what its tracks played: the sound itself, and their shares for the reverb and the echoes.
+#[derive(Default)]
+struct BusFx { eq: [EqFx; 3], comp: CompFx, gain: Option<f32>, bufs: [[[f32; 2]; CHUNK]; 3] }
 
 #[derive(PartialEq, Clone, Copy)]
 enum State { Stopped, Counting, Playing }
 
 pub struct Engine {
     shared: Arc<Shared>, stats: Option<Arc<Stats>>, bank: Arc<Bank>, rate: f32,
-    plan: Box<Plan>, channels: Box<[Channel]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
+    plan: Box<Plan>, channels: Box<[Channel]>, buses: Box<[BusFx]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
     state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, click: (f32, f32, f32),
     live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32, still: bool, marked: usize,
 }
@@ -131,7 +169,7 @@ impl Engine {
     pub fn new(shared: Arc<Shared>) -> Self {
         let rate = bank::RATE;
         Engine {
-            shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(),
+            shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(), buses: (0..MAX_TRACKS).map(|_| BusFx::default()).collect(),
             reverb: Reverb::new(rate), delay: Delay::new(rate), eq: EqFx::default(), comp: CompFx::default(), limiter: Limiter::default(),
             state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0,
         }
@@ -145,20 +183,31 @@ impl Engine {
         let ch = &mut self.channels[slot];
         ch.woken |= ch.quiet;
         ch.quiet = false;
-        if let Some(preset) = sound.preset {
+        if sound.mono { for v in &mut ch.voices { if v.active() { v.choke(); } } }
+        for part in sound.parts.iter().flatten() { self.part(slot, part, p, v, x, left); }
+    }
+    fn part(&mut self, slot: usize, part: &Part, key: u8, v: u8, x: Option<Bend>, left: Option<i64>) {
+        let (shape, p) = (part.shape, key as i32 + part.up);
+        if !(0..=127).contains(&p) { return; }
+        let (p, ch) = (p as u8, &mut self.channels[slot]);
+        let same = |o: &Voice| o.active() && o.shape.layer == shape.layer;
+        if let Some(preset) = part.preset {
             // One key may sound several recordings at once, such as a left and a right one.
             for (z, zone) in preset.zones.iter().enumerate().filter(|(_, z)| (z.keys.0..=z.keys.1).contains(&p) && (z.vels.0..=z.vels.1).contains(&v)) {
-                if zone.group > 0 { for o in &mut ch.voices { if o.active() && o.group == zone.group && o.age > 0 { o.choke(); } } }
+                if zone.group > 0 { for o in &mut ch.voices { if same(o) && o.group == zone.group && o.age > 0 { o.choke(); } } }
                 let i = free(&ch.voices);
                 ch.voices[i].start_recorded(preset, z, p, v, x, left);
+                if !shape.plain { ch.voices[i].fit(key, shape); }
             }
             return;
         }
-        let (inst, id) = (sound.inst, sound.inst.id);
-        if matches!(id, "kit808" | "kitrock") && matches!(p, 42 | 44 | 46) { for v in &mut ch.voices { if v.active() && v.is_hat() { v.choke(); } } }
-        if id == "sub808" { for v in &mut ch.voices { if v.active() && !v.released() { v.choke(); } } }
+        let (inst, id) = (part.inst, if part.patch.is_some() { "" } else { part.inst.id });
+        if matches!(id, "kit808" | "kitrock") && matches!(p, 42 | 44 | 46) { for v in &mut ch.voices { if same(v) && v.is_hat() { v.choke(); } } }
+        if id == "sub808" { for v in &mut ch.voices { if same(v) && !v.released() { v.choke(); } } }
         let i = free(&ch.voices);
-        ch.voices[i].start(inst, p, v, x, left, self.rate, &self.bank, self.seed);
+        self.seed = self.seed.wrapping_add(shape.layer as u32 * 7919);
+        ch.voices[i].start(inst, part.patch, p, v, x, left, self.rate, &self.bank, self.seed);
+        if !shape.plain { ch.voices[i].fit(key, shape); }
     }
     fn bpm(&self) -> f64 { self.plan.tempo.bpm(self.pos) }
     fn inst(&self, slot: usize) -> Option<Sound> { self.plan.strips.iter().find(|s| s.slot == slot).map(|s| s.sound) }
@@ -170,7 +219,7 @@ impl Engine {
     }
     fn log(&self, on: bool, p: u8, v: u8, at: Instant) { if self.recording { let _ = self.shared.played.push(Played { on, p, v, beat: self.heard(at) }); } }
     fn lift(&mut self, p: u8, at: Instant) {
-        if let Some(s) = self.live { for v in &mut self.channels[s].voices { if v.live && v.pitch == p { v.release(); } } }
+        if let Some(s) = self.live { for v in &mut self.channels[s].voices { if v.live && v.key == p { v.release(); } } }
         self.log(false, p, 0, at);
     }
 
@@ -179,6 +228,7 @@ impl Engine {
             Msg::Plan(p) => {
                 let old = std::mem::replace(&mut self.plan, p);
                 for s in &old.strips { if !self.plan.strips.iter().any(|n| n.slot == s.slot) { for v in &mut self.channels[s.slot].voices { v.choke(); } } }
+                for b in &old.buses { if !self.plan.buses.iter().any(|n| n.slot == b.slot) { self.buses[b.slot] = BusFx::default(); } }
                 let _ = self.shared.trash.push(old);
                 self.rewind();
             }
@@ -264,6 +314,7 @@ impl Engine {
         let n = out.len() / 2;
         self.advance(n);
         let (mut mix, mut rev, mut del) = ([[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK], [[0f32; 2]; CHUNK]);
+        for b in &self.plan.buses { self.buses[b.slot].bufs = Default::default(); }
         for s in &self.plan.strips {
             let ch = &mut self.channels[s.slot];
             let at = |k| value(&s.curves, k, self.pos);
@@ -279,22 +330,50 @@ impl Engine {
             let mut buf = [[0f32; 2]; CHUNK];
             let buf = &mut buf[..n];
             let mut any = false;
-            for v in &mut ch.voices { if v.active() { any = true; v.render(buf, self.rate, &self.bank); } }
+            let wow = ch.character.wow(&s.character, n, self.rate);
+            for v in &mut ch.voices { if v.active() { any = true; v.render(buf, self.rate, &self.bank, wow); } }
+            ch.character.run(&s.character, any, self.rate, buf);
             if s.curves.is_empty() { ch.eq.run(&s.eq, self.rate, buf); } else { ch.eq.run(&eq_at(&s.eq, &s.curves, self.pos), self.rate, buf); }
             ch.comp.run(&s.comp, self.rate, buf);
             let (g0, mut peak) = (ch.gain, 0f32);
+            let [dry, rev, del] = match s.bus { Some(b) => self.buses[b].bufs.each_mut(), None => [&mut mix, &mut rev, &mut del] };
             for (i, f) in buf.iter().enumerate() {
                 let t = (i + 1) as f32 / n as f32;
                 for c in 0..2 {
                     let x = f[c] * (g0[c] + (goal[c] - g0[c]) * t);
                     peak = peak.max(x.abs());
-                    mix[i][c] += x; rev[i][c] += x * reverb; del[i][c] += x * delay;
+                    dry[i][c] += x;
+                    rev[i][c] += x * reverb; del[i][c] += x * delay;
                 }
             }
             ch.gain = goal;
             if !any && peak < 1e-6 { ch.quiet = true; }
             self.shared.peak(s.slot, peak);
             self.shared.squeeze[s.slot].store(ch.comp.reduction.to_bits(), Relaxed);
+        }
+        for b in &self.plan.buses {
+            let fx = &mut self.buses[b.slot];
+            // Reverb and echoes get the same treatment as the sound they come from, so the group changes as a whole.
+            let eq = if b.curves.is_empty() { b.eq.clone() } else { eq_at(&b.eq, &b.curves, self.pos) };
+            for (fx, buf) in fx.eq.iter_mut().zip(&mut fx.bufs) { fx.run(&eq, self.rate, &mut buf[..n]); }
+            let (squeeze, step) = fx.comp.run(&b.comp, self.rate, &mut fx.bufs[0][..n]);
+            let to = b.volume + value(&b.curves, Knob::Volume, self.pos).unwrap_or(0.0);
+            let goal = if to > -59.9 { db(to as f32) } else { 0.0 };
+            let was = fx.gain.unwrap_or(goal);
+            let now = if (goal - was).abs() < 1e-5 { goal } else { was + (goal - was) * 0.3 };
+            fx.gain = Some(now);
+            let mut peak = 0f32;
+            for i in 0..n {
+                let g = was + (now - was) * (i + 1) as f32 / n as f32;
+                let wet = g * (squeeze + step * (i + 1) as f32);
+                for c in 0..2 {
+                    let x = fx.bufs[0][i][c] * g;
+                    peak = peak.max(x.abs());
+                    mix[i][c] += x; rev[i][c] += fx.bufs[1][i][c] * wet; del[i][c] += fx.bufs[2][i][c] * wet;
+                }
+            }
+            self.shared.peak(BUSES + b.slot, peak);
+            self.shared.squeeze[BUSES + b.slot].store(fx.comp.reduction.to_bits(), Relaxed);
         }
         self.reverb.run(&rev[..n], &mut mix[..n]);
         self.delay.run(&del[..n], &mut mix[..n], (0.75 * 60.0 / self.plan.tempo.bpm(self.pos)) as f32 * self.rate);

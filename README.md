@@ -50,10 +50,12 @@ What agents get:
 - **Humming:** press Hum, wait for the count, and hum one note at a time with the click. Levalune writes the tune down as notes on the selected track and throws the sound away. The song stays quiet meanwhile, because the microphone would hear it too; with headphones you can turn it back on in Settings.
 - **Selecting:** drag across empty timeline to mark bars on one or more tracks, or hold `Shift` to start the drag on a block. `Ctrl`-click picks several blocks. Then move, copy or delete them together, or ask your agent to change "this".
 - **Versions:** save the song under a name before you try something, and switch between versions while it plays. Undo also still works after you close Levalune.
+- **Making sounds:** ask your agent for one, such as "a lo-fi electric piano stacked on a pad". It layers up to four sounds into one instrument you can play, with wobble, drive, grit, hiss and chorus. Adjust those yourself in the track's sound panel, and save the ones you like under My instruments.
+- **Groups:** `Ctrl`-click or `Shift`-click track names, then press Group or `Ctrl+G`. The group gets its own volume, EQ, compression, mute and solo, and folds away with the arrow. A track's sound panel moves it in or out.
 - **Sounds:** besides the built-in synths, Levalune plays the recorded instruments that come with Windows, and any SoundFont (`.sf2`) you drop on the window. If you publish music, check the licence of the sounds you used.
 - **Shortcuts:** `Space` plays, `R` records, `H` hums, `Q` toggles the loop. `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste blocks, marked bars, or the selected notes in the note editor; paste lands where you last clicked. `Ctrl+D` duplicates.
 - **Ableton:** Export, MIDI, all tracks. Drag the file in and each part gets its own track. Ableton calls middle C "C3" where Levalune says "C4"; the notes are the same.
-- **Your songs** save themselves in `Documents\Levalune`, with exports, versions and sound packs in folders beside them. Removing Levalune leaves them there.
+- **Your songs** save themselves in `Documents\Levalune`, with exports, versions, sound packs and your saved instruments in folders beside them. Removing Levalune leaves them there.
 
 ## Build it yourself
 
@@ -75,6 +77,7 @@ A copy built this way keeps its songs in `songs/`, which Git ignores. Agents ope
 | `src/song.rs` | The song and every command that can change it. The window and agents use the same ones |
 | `src/engine.rs` | Sequencer, mixer and recorder on the audio thread |
 | `src/synth.rs`, `src/bank.rs` | The built-in instruments, all synthesised, and playback of recorded ones |
+| `src/recipe.rs`, `src/recipes.json` | Layered instruments: what they are made of, the built-in ones and the saved ones |
 | `src/fonts.rs` | Reads the Windows instruments and SoundFont files |
 | `src/hum.rs` | Turns humming into notes |
 | `src/history.rs` | Versions, and undo steps kept on disk |

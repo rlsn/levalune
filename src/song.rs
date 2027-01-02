@@ -2,7 +2,8 @@
 //! [`Song::run`], so anything one of them does the others can see and undo.
 //! Times are in beats (quarter notes); a note's start counts from the start of its clip.
 use crate::change::{Curve, Knob, Tempo, TempoChange};
-use crate::instruments::{DRUMS, INSTRUMENTS, drum_name, drum_pitch, find_instrument, instrument, is_drums};
+use crate::instruments::{DRUMS, drum_name, drum_pitch, find_instrument, instrument, is_drums, unknown};
+use crate::recipe::{self, Recipe};
 use crate::theory::{detect_key, parse_key, parse_pitch, pitch_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -41,6 +42,30 @@ pub struct Track {
     #[serde(default)] pub mute: bool, #[serde(default)] pub solo: bool, #[serde(default)] pub locked: bool,
     pub color: String, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, pub reverb: f64, pub delay: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve>,
+    /// A layered sound made for this track, in place of `instrument`.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub recipe: Option<Box<Recipe>>,
+    /// The group it plays through, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub group: Option<String>,
+}
+impl Track {
+    pub fn drums(&self) -> bool { self.recipe.as_ref().map_or_else(|| is_drums(&self.instrument), |r| r.drums) }
+    /// What the instrument is called. Nothing when its sound pack is missing.
+    pub fn sound_name(&self) -> Option<String> { self.recipe.as_ref().map(|r| r.name.clone()).or_else(|| instrument(&self.instrument).map(|i| i.label.into())) }
+    pub fn range(&self) -> (u8, u8) { self.recipe.as_ref().map_or_else(|| instrument(&self.instrument).map_or((0, 127), |i| i.range), |r| r.range()) }
+    pub fn gm(&self) -> u8 { self.recipe.as_ref().map_or_else(|| instrument(&self.instrument).map_or(0, |i| i.gm), |r| r.gm()) }
+    /// Gives the track another sound. A track still called after its old sound is renamed with it.
+    fn sound(&mut self, kind: String, recipe: Option<Recipe>) {
+        let named = self.sound_name().is_some_and(|n| n == self.name);
+        (self.instrument, self.recipe) = (kind, recipe.map(Box::new));
+        if named && let Some(n) = self.sound_name() { self.name = n; }
+    }
+}
+/// The sound somebody asked for by id or name. One the user saved comes along as a copy.
+fn pick(name: &str) -> Res<(String, Option<Recipe>)> {
+    let id = find_instrument(name);
+    if let Some(r) = recipe::mine(&id) { return Ok((recipe::CUSTOM.into(), Some(r))); }
+    if instrument(&id).is_none() { return Err(unknown(&id)); }
+    Ok((id, None))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,12 +92,17 @@ pub struct Loop { pub on: bool, pub start: f64, pub end: f64 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Master { pub volume: f64, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve> }
 
+/// Tracks that are mixed together first, then shaped as one. They always sit next to each other, and a group without tracks goes away.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Group { pub id: String, pub name: String, pub color: String, #[serde(default)] pub mute: bool, #[serde(default)] pub solo: bool, #[serde(flatten)] pub bus: Master }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Song {
     pub version: u32, pub title: String, pub bpm: f64, pub time_sig: (u8, u8), pub key: String, pub next_id: u32,
     #[serde(rename = "loop")] pub looping: Loop, pub sections: Vec<Section>, pub tracks: Vec<Track>, pub clips: Vec<Clip>, pub master: Master,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub tempo: Vec<TempoChange>,
+    #[serde(default)] pub groups: Vec<Group>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,7 +249,18 @@ struct CompArgs { on: Option<bool>, threshold: Option<f64>, ratio: Option<f64>, 
 #[derive(Deserialize, Default)] #[serde(deny_unknown_fields)]
 struct TrackArgs {
     track: Option<String>, name: Option<String>, instrument: Option<String>, volume: Option<f64>, pan: Option<f64>, mute: Option<bool>, solo: Option<bool>,
-    locked: Option<bool>, color: Option<String>, reverb: Option<f64>, delay: Option<f64>, eq: Option<EqArgs>, comp: Option<CompArgs>, index: Option<usize>,
+    locked: Option<bool>, color: Option<String>, reverb: Option<f64>, delay: Option<f64>, eq: Option<EqArgs>, comp: Option<CompArgs>, index: Option<usize>, group: Option<String>,
+}
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct JoinArgs { tracks: Vec<String>, group: Option<String>, name: Option<String> }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct GroupArgs { group: String, name: Option<String>, volume: Option<f64>, mute: Option<bool>, solo: Option<bool>, color: Option<String>, eq: Option<EqArgs>, comp: Option<CompArgs> }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct UngroupArgs { group: String }
+#[derive(Deserialize)] #[serde(deny_unknown_fields)]
+struct MakeArgs {
+    track: Option<String>, from: Option<String>, name: Option<String>, layers: Option<Vec<Value>>, volume: Option<f64>, wobble: Option<f64>, drive: Option<f64>, crush: Option<f64>, noise: Option<f64>, chorus: Option<f64>,
+    low_cut: Option<f64>, high_cut: Option<f64>, mono: Option<bool>,
 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct SongArgs { title: Option<String>, bpm: Option<f64>, key: Option<String>, time_signature: Option<String> }
@@ -298,7 +339,7 @@ fn set_comp(c: &mut Comp, a: Option<CompArgs>) {
 fn cut(s: &str, n: usize) -> String { s.trim().chars().take(n).collect() }
 
 /// The commands an agent may combine in one batch.
-pub const EDITS: [&str; 16] = ["set_song", "set_tempo", "add_track", "update_track", "delete_track", "write_clip", "update_clip", "duplicate_clip", "delete_clip", "edit_notes", "clear_bars", "copy_section", "automate", "set_sections", "set_loop", "set_master"];
+pub const EDITS: [&str; 20] = ["set_song", "set_tempo", "add_track", "update_track", "make_instrument", "delete_track", "group_tracks", "update_group", "ungroup", "write_clip", "update_clip", "duplicate_clip", "delete_clip", "edit_notes", "clear_bars", "copy_section", "automate", "set_sections", "set_loop", "set_master"];
 /// A new line takes the place of any it overlaps.
 fn add_curve(curves: &mut Vec<Curve>, new: Curve) {
     let (a, b) = new.span();
@@ -315,11 +356,45 @@ impl Song {
             version: 1, title: title.into(), bpm: 100.0, time_sig: (4, 4), key: String::new(), next_id: 1, looping: Loop { on: false, start: 0.0, end: 16.0 },
             sections: vec![], tracks: vec![], clips: vec![],
             master: Master { volume: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 }, curves: vec![] },
-            tempo: vec![],
+            tempo: vec![], groups: vec![],
         }
     }
-    /// The same song with nothing but one track sounding.
-    pub fn only(&self, track: &str) -> Song { let mut s = self.clone(); for t in &mut s.tracks { t.solo = false; t.mute = t.id != track; } s }
+    /// The same song with nothing but one track or one group sounding.
+    pub fn only(&self, id: &str) -> Song {
+        let mut s = self.clone();
+        // Inside a group, its own mutes still count.
+        for t in &mut s.tracks { t.solo = false; t.mute = t.id != id && (t.group.as_deref() != Some(id) || t.mute); }
+        for g in &mut s.groups { (g.mute, g.solo) = (false, false); }
+        s
+    }
+    pub fn group(&self, t: &Track) -> Option<&Group> { let id = t.group.as_ref()?; self.groups.iter().find(|g| g.id == *id) }
+    pub fn muted(&self, t: &Track) -> bool { t.mute || self.group(t).is_some_and(|g| g.mute) }
+    fn group_at(&self, r: &str) -> Res<usize> {
+        self.groups.iter().position(|g| g.id == r).or_else(|| self.groups.iter().position(|g| g.name.eq_ignore_ascii_case(r))).ok_or_else(|| {
+            let all: Vec<_> = self.groups.iter().map(|g| format!("{} ({})", g.id, g.name)).collect();
+            format!("No group \"{r}\". Groups: {}.", if all.is_empty() { "none yet, make one with group_tracks".into() } else { all.join(", ") })
+        })
+    }
+    /// Changing a group changes how all of its tracks sound, the locked ones too.
+    fn guard_group(&self, group: usize, by: By) -> Res<()> { let id = Some(&self.groups[group].id); (0..self.tracks.len()).filter(|i| self.tracks[*i].group.as_ref() == id).try_for_each(|i| self.guard(i, by)) }
+    /// Puts a track behind the last one of a group.
+    fn join(&mut self, track: usize, group: String) {
+        if self.tracks[track].group.as_ref() == Some(&group) { return; }
+        let mut t = self.tracks.remove(track);
+        let to = self.tracks.iter().rposition(|x| x.group.as_ref() == Some(&group)).map_or(track, |i| i + 1);
+        t.group = Some(group);
+        self.tracks.insert(to, t);
+    }
+    /// Keeps the tracks of a group together, where its first one is, and drops groups without any.
+    fn tidy(&mut self) {
+        for t in &mut self.tracks { if t.group.as_ref().is_some_and(|g| !self.groups.iter().any(|x| x.id == *g)) { t.group = None; } }
+        let first = |t: &Track, i: usize, all: &[Option<String>]| t.group.as_ref().and_then(|_| all.iter().position(|g| *g == t.group)).unwrap_or(i);
+        let all: Vec<Option<String>> = self.tracks.iter().map(|t| t.group.clone()).collect();
+        let mut order: Vec<(usize, Track)> = std::mem::take(&mut self.tracks).into_iter().enumerate().map(|(i, t)| (first(&t, i, &all), t)).collect();
+        order.sort_by_key(|x| x.0);
+        self.tracks = order.into_iter().map(|x| x.1).collect();
+        self.groups.retain(|g| all.iter().flatten().any(|x| *x == g.id));
+    }
     pub fn bar(&self) -> f64 { self.time_sig.0 as f64 * 4.0 / self.time_sig.1 as f64 }
     pub fn end(&self) -> f64 { self.clips.iter().map(|c| c.start + c.length).fold(0.0, f64::max) }
     pub fn tempo(&self) -> Tempo { Tempo { base: self.bpm, changes: self.tempo.clone() } }
@@ -355,10 +430,33 @@ impl Song {
         if s.is_finite() && (0.0..1e5).contains(&s) { Ok(round(s)) } else { Err("A clip cannot start before bar 1.".into()) }
     }
 
+    fn new_track(&mut self, kind: String, recipe: Option<Recipe>) -> String {
+        let id = self.id("t");
+        let mut t = Track {
+            id: id.clone(), name: String::new(), instrument: kind, volume: -6.0, pan: 0.0, mute: false, solo: false, locked: false, color: COLORS[self.tracks.len() % COLORS.len()].into(),
+            eq: Eq::default(), comp: Comp::default(), reverb: 0.12, delay: 0.0, curves: vec![], recipe: recipe.map(Box::new), group: None,
+        };
+        t.name = t.sound_name().unwrap_or_default();
+        // Drums and basses stay clear of the room.
+        t.reverb = match t.instrument.as_str() {
+            "kitrock" | "dustkit" => 0.08, "kit808" | "bass" | "synbass" | "sub808" | "reese" | "acid" => 0.02,
+            recipe::CUSTOM if t.drums() => 0.08, recipe::CUSTOM if (32..40).contains(&t.gm()) => 0.02, _ => 0.12,
+        };
+        self.tracks.push(t);
+        id
+    }
+    /// A track's clips are written for drums or for pitches, and its sound has to match.
+    fn may_play(&self, track: usize, drums: bool) -> Res<()> {
+        let t = &self.tracks[track];
+        if drums != t.drums() && self.clips.iter().any(|c| c.track == t.id) { return Err("A track with clips cannot switch between drums and a pitched instrument. Add a new track instead.".into()); }
+        Ok(())
+    }
+
     /// Runs one command. A command that fails leaves the song exactly as it was.
     pub fn run(&mut self, name: &str, a: &Value, by: By) -> Res<Done> {
         let mut next = self.clone();
         let done = next.apply(name, a, by)?;
+        next.tidy();
         *self = next;
         Ok(done)
     }
@@ -379,37 +477,61 @@ impl Song {
             }
             "add_track" => {
                 let a: TrackArgs = args(v)?;
-                let kind = find_instrument(a.instrument.as_deref().unwrap_or_default());
-                let inst = instrument(&kind).ok_or_else(|| unknown_instrument(&kind))?;
+                let (kind, recipe) = pick(a.instrument.as_deref().unwrap_or_default())?;
+                let group = a.group.as_deref().filter(|g| !g.is_empty()).map(|g| self.group_at(g)).transpose()?.map(|g| self.groups[g].id.clone());
                 if self.tracks.len() >= crate::MAX_TRACKS { return Err(format!("This song already has {} tracks.", crate::MAX_TRACKS)); }
-                let reverb = match inst.id { "kitrock" => 0.08, "kit808" | "bass" | "synbass" | "sub808" => 0.02, _ => 0.12 };
-                let id = self.id("t");
-                self.tracks.push(Track {
-                    id: id.clone(), name: inst.label.into(), instrument: kind, volume: -6.0, pan: 0.0, mute: false, solo: false, locked: false,
-                    color: COLORS[self.tracks.len() % COLORS.len()].into(), eq: Eq::default(), comp: Comp::default(), reverb, delay: 0.0, curves: vec![],
-                });
+                let id = self.new_track(kind, recipe);
                 let t = self.tracks.last_mut().unwrap();
                 settings(t, a);
-                Ok(Done { text: format!("Added track {id} \"{}\" ({}).", t.name, t.instrument), id: Some(id) })
+                let text = format!("Added track {id} \"{}\" ({}).", t.name, if t.recipe.is_some() { t.sound_name().unwrap_or_default() } else { t.instrument.clone() });
+                if let Some(g) = group { self.join(self.tracks.len() - 1, g); }
+                Ok(Done { text, id: Some(id) })
+            }
+            "make_instrument" => {
+                let a: MakeArgs = args(v)?;
+                let at = a.track.as_deref().map(|t| self.track_at(t)).transpose()?;
+                if let Some(i) = at { self.guard(i, by)?; }
+                // It starts from what was asked for, or else from what the track plays now.
+                let from = match (&a.from, at) {
+                    (Some(f), _) => { let id = find_instrument(f); Some(Recipe::of(&id).ok_or_else(|| unknown(&id))?) }
+                    (None, Some(i)) => self.tracks[i].recipe.as_deref().cloned().or_else(|| Recipe::of(&self.tracks[i].instrument)),
+                    _ => None,
+                };
+                let mut r = from.unwrap_or_default();
+                if let Some(l) = a.layers { r.layers = l.iter().map(recipe::layer).collect::<Res<_>>()?; }
+                if r.layers.is_empty() { return Err("Give layers, or an instrument to start from.".into()); }
+                if let Some(n) = a.name { r.name = n; }
+                for (slot, x) in [(&mut r.volume, a.volume), (&mut r.wobble, a.wobble), (&mut r.drive, a.drive), (&mut r.crush, a.crush), (&mut r.noise, a.noise), (&mut r.chorus, a.chorus), (&mut r.low_cut, a.low_cut), (&mut r.high_cut, a.high_cut)] { if let Some(x) = x { *slot = x; } }
+                r.mono = a.mono.unwrap_or(r.mono);
+                let r = r.clean()?;
+                let said = r.text();
+                let id = match at {
+                    Some(i) => {
+                        self.may_play(i, r.drums)?;
+                        self.tracks[i].sound(recipe::CUSTOM.into(), Some(r));
+                        self.tracks[i].id.clone()
+                    }
+                    None if self.tracks.len() >= crate::MAX_TRACKS => return Err(format!("This song already has {} tracks.", crate::MAX_TRACKS)),
+                    None => self.new_track(recipe::CUSTOM.into(), Some(r)),
+                };
+                Ok(Done { text: format!("{} {id} \"{}\" plays {said}", if at.is_some() { "Track" } else { "New track" }, self.tracks[self.track_at(&id)?].name), id: Some(id) })
             }
             "update_track" => {
                 let a: TrackArgs = args(v)?;
                 let i = self.track_at(a.track.as_deref().unwrap_or(""))?;
                 self.guard(i, by)?;
                 let id = self.tracks[i].id.clone();
-                if let Some(kind) = &a.instrument.as_deref().map(find_instrument) {
-                    let inst = instrument(kind).ok_or_else(|| unknown_instrument(kind))?;
-                    if inst.drums != is_drums(&self.tracks[i].instrument) && self.clips.iter().any(|c| c.track == id) {
-                        return Err("A track with clips cannot switch between drums and a pitched instrument. Add a new track instead.".into());
-                    }
-                    let t = &mut self.tracks[i];
-                    if instrument(&t.instrument).is_some_and(|old| old.label == t.name) { t.name = inst.label.into(); }
-                    t.instrument = kind.clone();
+                if let Some(name) = a.instrument.as_deref() {
+                    let (kind, recipe) = pick(name)?;
+                    self.may_play(i, recipe.as_ref().map_or_else(|| is_drums(&kind), |r| r.drums))?;
+                    self.tracks[i].sound(kind, recipe);
                 }
                 let t = &mut self.tracks[i];
                 if let (Some(l), By::User) = (a.locked, by) { t.locked = l; }
-                let (index, text) = (a.index, format!("Updated {id} \"{}\".", t.name));
+                let (index, group, text) = (a.index, a.group.clone(), format!("Updated {id} \"{}\".", t.name));
                 settings(t, a);
+                match group.as_deref() { Some("") => self.tracks[i].group = None, Some(g) => { let g = self.groups[self.group_at(g)?].id.clone(); self.join(i, g); } None => {} }
+                let i = self.track_at(&id)?;
                 if let Some(to) = index { let t = self.tracks.remove(i); self.tracks.insert(to.min(self.tracks.len()), t); }
                 Ok(text.into())
             }
@@ -421,6 +543,46 @@ impl Song {
                 self.clips.retain(|c| c.track != t.id);
                 Ok(format!("Deleted track \"{}\".", t.name).into())
             }
+            "group_tracks" => {
+                let a: JoinArgs = args(v)?;
+                let mut ids: Vec<String> = vec![];
+                for t in &a.tracks { let i = self.track_at(t)?; self.guard(i, by)?; if !ids.contains(&self.tracks[i].id) { ids.push(self.tracks[i].id.clone()); } }
+                if ids.is_empty() { return Err("Say which tracks to group.".into()); }
+                let name = a.name.map(|n| cut(&n, 60)).filter(|n| !n.is_empty());
+                let g = match &a.group {
+                    Some(g) => { let g = self.group_at(g)?; self.guard_group(g, by)?; if let Some(n) = name { self.groups[g].name = n; } g }
+                    None => {
+                        let id = self.id("g");
+                        let drums = ids.iter().all(|t| self.tracks.iter().any(|x| x.id == *t && x.drums()));
+                        let name = name.unwrap_or_else(|| (1..).map(|n| match (drums, n) { (true, 1) => "All drums".into(), (true, n) => format!("All drums {n}"), (_, n) => format!("Group {n}") }).find(|n| self.groups.iter().all(|g| g.name != *n)).unwrap());
+                        self.groups.push(Group { color: COLORS[(self.groups.len() * 3 + 5) % COLORS.len()].into(), id, name, mute: false, solo: false, bus: Master { volume: 0.0, eq: Eq::default(), comp: Comp::default(), curves: vec![] } });
+                        self.groups.len() - 1
+                    }
+                };
+                let (id, name) = (self.groups[g].id.clone(), self.groups[g].name.clone());
+                for t in &ids { let i = self.track_at(t)?; self.join(i, id.clone()); }
+                Ok(Done { text: format!("Group {id} \"{name}\" holds {}.", self.tracks.iter().filter(|t| t.group.as_ref() == Some(&id)).map(|t| format!("{} \"{}\"", t.id, t.name)).collect::<Vec<_>>().join(", ")), id: Some(id) })
+            }
+            "update_group" => {
+                let a: GroupArgs = args(v)?;
+                let i = self.group_at(&a.group)?;
+                self.guard_group(i, by)?;
+                let g = &mut self.groups[i];
+                if let Some(n) = a.name.map(|n| cut(&n, 60)).filter(|n| !n.is_empty()) { g.name = n; }
+                set(&mut g.bus.volume, a.volume, -60.0, 6.0);
+                (g.mute, g.solo) = (a.mute.unwrap_or(g.mute), a.solo.unwrap_or(g.solo));
+                if let Some(c) = a.color.filter(|c| is_color(c)) { g.color = c; }
+                set_eq(&mut g.bus.eq, a.eq); set_comp(&mut g.bus.comp, a.comp);
+                Ok(format!("Updated group {} \"{}\".", g.id, g.name).into())
+            }
+            "ungroup" => {
+                let a: UngroupArgs = args(v)?;
+                let i = self.group_at(&a.group)?;
+                self.guard_group(i, by)?;
+                let g = self.groups.remove(i);
+                for t in &mut self.tracks { if t.group.as_ref() == Some(&g.id) { t.group = None; } }
+                Ok(format!("Took the group \"{}\" apart. Its tracks stay, without the group's volume, EQ and compression.", g.name).into())
+            }
             "write_clip" => {
                 let a: WriteArgs = args(v)?;
                 let old = a.clip.as_deref().map(|c| self.clip_at(c)).transpose()?;
@@ -428,7 +590,7 @@ impl Song {
                 let track = match (&a.track, old) { (Some(t), _) => t.clone(), (None, Some(c)) => self.clips[c].track.clone(), _ => return Err("Say which track the clip goes on (track).".into()) };
                 let ti = self.track_at(&track)?;
                 self.guard(ti, by)?;
-                let (tid, tname, drums) = (self.tracks[ti].id.clone(), self.tracks[ti].name.clone(), is_drums(&self.tracks[ti].instrument));
+                let (tid, tname, drums) = (self.tracks[ti].id.clone(), self.tracks[ti].name.clone(), self.tracks[ti].drums());
                 let prev = old.map(|c| self.clips[c].clone());
                 let loop_len = round(a.bars.map(|b| b * bar).or(prev.as_ref().map(|c| c.loop_len)).ok_or("Say how many bars the clip is (bars).")?);
                 if !(loop_len > 0.0 && loop_len <= 256.0 * bar) { return Err("bars must be more than 0 and at most 256.".into()); }
@@ -461,11 +623,11 @@ impl Song {
                 let i = self.clip_at(&a.clip)?;
                 let from = self.track_at(&self.clips[i].track)?;
                 self.guard(from, by)?;
-                let drums = is_drums(&self.tracks[from].instrument);
+                let drums = self.tracks[from].drums();
                 if let Some(t) = &a.track {
                     let to = self.track_at(t)?;
                     self.guard(to, by)?;
-                    if is_drums(&self.tracks[to].instrument) != drums { return Err("Clips cannot move between drum tracks and pitched tracks.".into()); }
+                    if self.tracks[to].drums() != drums { return Err("Clips cannot move between drum tracks and pitched tracks.".into()); }
                     self.clips[i].track = self.tracks[to].id.clone();
                 }
                 let start = self.place(self.clips[i].start, a.start_bar, a.start)?;
@@ -587,7 +749,7 @@ impl Song {
                     let from = self.track_at(&self.clips[i].track)?;
                     let to = usize::try_from(from as i64 + a.rows as i64).ok().filter(|t| *t < self.tracks.len()).ok_or("There is no track there.")?;
                     self.guard(from, by)?; self.guard(to, by)?;
-                    if is_drums(&self.tracks[from].instrument) != is_drums(&self.tracks[to].instrument) { return Err("Drum blocks and pitched blocks cannot trade places.".into()); }
+                    if self.tracks[from].drums() != self.tracks[to].drums() { return Err("Drum blocks and pitched blocks cannot trade places.".into()); }
                     let mut c = self.clips[i].clone();
                     c.start = round(c.start + by_beats); c.track = self.tracks[to].id.clone();
                     if a.copy { c.id = self.id("c"); new.push(c.id.clone()); self.clips.push(c); } else { self.clips[i] = c; }
@@ -616,8 +778,9 @@ impl Song {
                     }).collect::<Res<_>>()?,
                 };
                 let master = a.track.eq_ignore_ascii_case("master");
-                if master && !matches!(a.setting, Knob::Volume | Knob::LowCut | Knob::HighCut) { return Err("The master can change volume, low_cut and high_cut.".into()); }
-                let (name, curves) = if master { ("the whole mix".to_string(), &mut self.master.curves) } else { let i = self.track_at(&a.track)?; self.guard(i, by)?; let t = &mut self.tracks[i]; (format!("\"{}\"", t.name), &mut t.curves) };
+                let group = if master || self.track_at(&a.track).is_ok() { None } else { self.group_at(&a.track).ok() };
+                if (master || group.is_some()) && !matches!(a.setting, Knob::Volume | Knob::LowCut | Knob::HighCut) { return Err("The master and groups can change volume, low_cut and high_cut.".into()); }
+                let (name, curves) = if master { ("the whole mix".to_string(), &mut self.master.curves) } else if let Some(g) = group { self.guard_group(g, by)?; let g = &mut self.groups[g]; (format!("the group \"{}\"", g.name), &mut g.bus.curves) } else { let i = self.track_at(&a.track)?; self.guard(i, by)?; let t = &mut self.tracks[i]; (format!("\"{}\"", t.name), &mut t.curves) };
                 let set = a.setting.name();
                 if points.is_empty() { curves.retain(|c| c.set != a.setting); return Ok(format!("Removed the {set} changes on {name}.").into()); }
                 let (lo, hi) = a.setting.range();
@@ -710,7 +873,7 @@ impl Song {
         };
         let (mut said, mut total, mut left) = (vec![], 0, 0);
         for i in list {
-            let (id, name, drums) = (self.tracks[i].id.clone(), self.tracks[i].name.clone(), is_drums(&self.tracks[i].instrument));
+            let (id, name, drums) = (self.tracks[i].id.clone(), self.tracks[i].name.clone(), self.tracks[i].drums());
             if drums && a.transpose.is_some() { if named.is_some() { return Err(format!("\"{name}\" is a drum track, which cannot be transposed.")); } continue; }
             let mut count = 0;
             for (_, c) in self.clips.iter_mut().enumerate().filter(|(k, c)| c.track == id && only.is_none_or(|o| o == *k)) {
@@ -757,7 +920,7 @@ impl Song {
         let list = match a.tracks { Some(t) => t.iter().map(|t| self.track_at(t)).collect::<Res<Vec<_>>>()?, None => (0..self.tracks.len()).collect() };
         let (mut copied, mut skipped) = (0, vec![]);
         for i in list {
-            let (id, name, drums) = (self.tracks[i].id.clone(), self.tracks[i].name.clone(), is_drums(&self.tracks[i].instrument));
+            let (id, name, drums) = (self.tracks[i].id.clone(), self.tracks[i].name.clone(), self.tracks[i].drums());
             let source: Vec<Clip> = self.clips.iter().filter(|c| c.track == id && c.start < end - EPS && c.start + c.length > from + EPS).cloned().collect();
             let curves: Vec<Curve> = self.tracks[i].curves.iter().filter_map(|c| c.part(from, end, 0.0)).collect();
             if source.is_empty() && curves.is_empty() { continue; }
@@ -826,7 +989,7 @@ impl Song {
     pub fn describe(&self, only: Option<&str>) -> Res<String> {
         if let Some(id) = only {
             let c = &self.clips[self.clip_at(id)?];
-            return Ok(format!("{} notes: {}", c.id, notes_to_text(&c.notes, is_drums(&self.tracks[self.track_at(&c.track)?].instrument))));
+            return Ok(format!("{} notes: {}", c.id, notes_to_text(&c.notes, self.tracks[self.track_at(&c.track)?].drums())));
         }
         let (bar, mut o) = (self.bar(), String::new());
         let _ = writeln!(o, "\"{}\" | {} BPM | {}/{} ({bar} beats per bar) | key: {} | {} bars long", self.title, self.bpm, self.time_sig.0, self.time_sig.1, if self.key.is_empty() { "not set" } else { &self.key }, round(self.end() / bar));
@@ -836,15 +999,27 @@ impl Song {
         let lines = |curves: &[Curve]| curves.iter().map(|c| format!("  {} changes over time (bar value): {}\n", c.set.name(), c.points.iter().map(|p| format!("{} {}", self.at(p.0), round(p.1))).collect::<Vec<_>>().join("; "))).collect::<String>();
         if !self.master.curves.is_empty() { let _ = write!(o, "Master\n{}", lines(&self.master.curves)); }
         if self.tracks.is_empty() { o.push_str("No tracks yet.\n"); }
+        let shape = |eq: &Eq, comp: &Comp| {
+            let mut o = format!("EQ low {}/mid {}@{}Hz/high {}", eq.low, eq.mid, eq.mid_freq, eq.high);
+            if eq.low_cut > 20.0 { let _ = write!(o, ", low cut {}Hz", eq.low_cut); }
+            if eq.high_cut < 20000.0 { let _ = write!(o, ", high cut {}Hz", eq.high_cut); }
+            if !eq.on { o.push_str(" (EQ off)"); }
+            if comp.on { let _ = write!(o, ", comp {}dB {}:1", comp.threshold, comp.ratio); }
+            o
+        };
+        let mut inside = None;
         for t in &self.tracks {
-            let drums = is_drums(&t.instrument);
-            let _ = write!(o, "\nTrack {} \"{}\" {}, {} dB, pan {}, reverb {}, delay {}, EQ low {}/mid {}@{}Hz/high {}", t.id, t.name, t.instrument, t.volume, t.pan, t.reverb, t.delay, t.eq.low, t.eq.mid, t.eq.mid_freq, t.eq.high);
-            if t.eq.low_cut > 20.0 { let _ = write!(o, ", low cut {}Hz", t.eq.low_cut); }
-            if t.eq.high_cut < 20000.0 { let _ = write!(o, ", high cut {}Hz", t.eq.high_cut); }
-            if !t.eq.on { o.push_str(" (EQ off)"); }
-            if t.comp.on { let _ = write!(o, ", comp {}dB {}:1", t.comp.threshold, t.comp.ratio); }
+            if t.group != inside && let Some(g) = self.group(t) {
+                let _ = writeln!(o, "\nGroup {} \"{}\" of {}: {} dB, {}{}{}", g.id, g.name, self.tracks.iter().filter(|x| x.group == t.group).map(|x| x.id.as_str()).collect::<Vec<_>>().join(", "), g.bus.volume, shape(&g.bus.eq, &g.bus.comp), if g.mute { ", MUTED" } else { "" }, if g.solo { ", SOLO" } else { "" });
+                o.push_str(&lines(&g.bus.curves));
+            }
+            inside = t.group.clone();
+            let drums = t.drums();
+            let _ = write!(o, "\nTrack {} \"{}\" {}, {} dB, pan {}, reverb {}, delay {}, {}", t.id, t.name, t.instrument, t.volume, t.pan, t.reverb, t.delay, shape(&t.eq, &t.comp));
+            if let Some(g) = &t.group { let _ = write!(o, ", in group {g}"); }
             for (on, label) in [(t.mute, "MUTED"), (t.solo, "SOLO"), (t.locked, "LOCKED by the user")] { if on { let _ = write!(o, ", {label}"); } }
             o.push('\n');
+            if let Some(r) = &t.recipe { let _ = writeln!(o, "  Its sound: {}", r.text()); }
             o.push_str(&lines(&t.curves));
             let mut clips: Vec<&Clip> = self.clips.iter().filter(|c| c.track == t.id).collect();
             clips.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -866,11 +1041,11 @@ impl Song {
         let bar = self.bar();
         // Played notes sit a hair early or late; name the beat they belong to.
         let place = |b: f64| { let b = if (b * 4.0 - (b * 4.0).round()).abs() < 0.2 { (b * 4.0).round() / 4.0 } else { b }; format!("bar {} beat {}", ((b + EPS) / bar).floor() + 1.0, ((b % bar + 1.0) * 100.0).round() / 100.0) };
-        let tracks: Vec<(&Track, Vec<Note>)> = self.tracks.iter().filter(|t| !t.mute && !is_drums(&t.instrument)).map(|t| (t, self.track_notes(&t.id))).collect();
+        let tracks: Vec<(&Track, Vec<Note>)> = self.tracks.iter().filter(|t| !self.muted(t) && !t.drums()).map(|t| (t, self.track_notes(&t.id))).collect();
         let mut issues = vec![];
         for (t, notes) in &tracks {
             if notes.is_empty() { issues.push(format!("\"{}\" has no notes.", t.name)); continue; }
-            let (lo, hi) = instrument(&t.instrument).map_or((0, 127), |i| i.range);
+            let (lo, hi) = t.range();
             let outside: Vec<_> = notes.iter().filter(|n| n.p < lo || n.p > hi).collect();
             if let Some(f) = outside.first() { issues.push(format!("\"{}\": {} note(s) outside the instrument's natural range {}-{}, first at {}.", t.name, outside.len(), pitch_name(lo), pitch_name(hi), place(f.s))); }
             // Each section is judged by its own key.
@@ -904,11 +1079,11 @@ impl Song {
     }
 }
 
-fn unknown_instrument(k: &str) -> String { format!("Unknown instrument \"{k}\". Search the recorded ones with the sounds tool, or use a built-in one: {}.", INSTRUMENTS.iter().map(|i| i.id).collect::<Vec<_>>().join(", ")) }
+fn is_color(c: &str) -> bool { c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|x| x.is_ascii_hexdigit()) }
 fn settings(t: &mut Track, a: TrackArgs) {
     if let Some(n) = a.name.map(|n| cut(&n, 60)).filter(|n| !n.is_empty()) { t.name = n; }
     set(&mut t.volume, a.volume, -60.0, 6.0); set(&mut t.pan, a.pan, -1.0, 1.0); set(&mut t.reverb, a.reverb, 0.0, 1.0); set(&mut t.delay, a.delay, 0.0, 1.0);
     t.mute = a.mute.unwrap_or(t.mute); t.solo = a.solo.unwrap_or(t.solo);
-    if let Some(c) = a.color.filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|x| x.is_ascii_hexdigit())) { t.color = c; }
+    if let Some(c) = a.color.filter(|c| is_color(c)) { t.color = c; }
     set_eq(&mut t.eq, a.eq); set_comp(&mut t.comp, a.comp);
 }

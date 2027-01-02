@@ -1,6 +1,6 @@
 //! Reading and writing .mid files.
 use crate::change::{Knob, value};
-use crate::instruments::{self, is_drums};
+use crate::instruments;
 use crate::song::{Imported, Note, Song};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind, num::*};
 
@@ -33,14 +33,14 @@ pub fn write(song: &Song, only: Option<&str>) -> Vec<u8> {
     let mut smf = Smf::new(Header { format: Format::Parallel, timing: Timing::Metrical(u15::new(PPQ)) });
     smf.tracks.push(finish(head));
     let mut melodic = 0;
-    for t in song.tracks.iter().filter(|t| only.is_none_or(|id| t.id == id)) {
-        let ch = if is_drums(&t.instrument) { 9 } else { let c = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][melodic % 15]; melodic += 1; c };
+    for t in song.tracks.iter().filter(|t| only.is_none_or(|id| t.id == id || t.group.as_deref() == Some(id))) {
+        let ch = if t.drums() { 9 } else { let c = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][melodic % 15]; melodic += 1; c };
         let msg = |message| TrackEventKind::Midi { channel: u4::new(ch), message };
         let cc = |c: u8, v: f64| msg(MidiMessage::Controller { controller: u7::new(c), value: u7::new(v.round().clamp(0.0, 127.0) as u8) });
         let mut ev = vec![
             (0, 0, meta(MetaMessage::TrackName(t.name.as_bytes()))),
-            (0, 1, msg(MidiMessage::ProgramChange { program: u7::new(instruments::instrument(&t.instrument).map_or(0, |i| i.gm)) })),
-            (0, 1, cc(7, 100.0 * 10f64.powf((t.volume + 6.0) / 40.0))),
+            (0, 1, msg(MidiMessage::ProgramChange { program: u7::new(t.gm()) })),
+            (0, 1, cc(7, 100.0 * 10f64.powf((t.volume + song.group(t).map_or(0.0, |g| g.bus.volume) + 6.0) / 40.0))),
             (0, 1, cc(10, (t.pan + 1.0) * 63.5)),
         ];
         // Volume lines become expression and pan lines pan; other settings have no common MIDI name.

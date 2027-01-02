@@ -1,8 +1,7 @@
 //! Ears for agents: what each part sounds like in the mix, as numbers and plain warnings.
 use crate::bank::RATE;
 use crate::engine::{Measure, bounce_part, measure};
-use crate::instruments::is_drums;
-use crate::song::{Comp, Eq, Song, Track};
+use crate::song::{Comp, Eq, Group, Song, Track};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -28,15 +27,18 @@ pub fn each<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 /// Listens to each track by itself, as it goes into the mix, before the master changes it.
 pub fn tracks(song: &Song, tracks: &[&Track], from: f64, to: f64) -> Vec<Heard> { parts(song, tracks, &[(from, to)]).pop().unwrap_or_default() }
 /// The same for several stretches of the song, playing every track only once.
-pub fn parts(song: &Song, tracks: &[&Track], spans: &[(f64, f64)]) -> Vec<Vec<Heard>> {
+pub fn parts(song: &Song, tracks: &[&Track], spans: &[(f64, f64)]) -> Vec<Vec<Heard>> { alone(song, &tracks.iter().map(|t| (t.id.as_str(), t.name.as_str(), t.drums())).collect::<Vec<_>>(), spans) }
+/// Each group by itself, after its own EQ, compression and fader.
+pub fn groups(song: &Song, groups: &[&Group], from: f64, to: f64) -> Vec<Heard> { alone(song, &groups.iter().map(|g| (g.id.as_str(), g.name.as_str(), false)).collect::<Vec<_>>(), &[(from, to)]).pop().unwrap_or_default() }
+fn alone(song: &Song, parts: &[(&str, &str, bool)], spans: &[(f64, f64)]) -> Vec<Vec<Heard>> {
     let (from, to) = spans.iter().fold((f64::MAX, 0f64), |a, s| (a.0.min(s.0), a.1.max(s.1)));
     if spans.is_empty() || to <= from { return vec![]; }
-    let mut by_track: Vec<_> = each(tracks, |t| {
-        let mut s = song.only(&t.id);
+    let mut by_track: Vec<_> = each(parts, |&(id, name, drums)| {
+        let mut s = song.only(id);
         // Well below the limiter, and put back afterwards.
         (s.master.volume, s.master.eq, s.master.comp) = (-15.0, Eq::default(), Comp::default()); s.master.curves.clear();
         let audio: Vec<f32> = bounce_part(&s, from, to, 0.5).into_iter().map(|x| x * 10f32.powf(15.0 / 20.0)).collect();
-        cut(song, &audio, from, spans).into_iter().map(|a| Heard { id: t.id.clone(), name: t.name.clone(), drums: is_drums(&t.instrument), measure: measure(a), frames: spectrum(a) }).collect::<Vec<_>>().into_iter()
+        cut(song, &audio, from, spans).into_iter().map(|a| Heard { id: id.into(), name: name.into(), drums, measure: measure(a), frames: spectrum(a) }).collect::<Vec<_>>().into_iter()
     });
     spans.iter().map(|_| by_track.iter_mut().filter_map(Iterator::next).collect()).collect()
 }
