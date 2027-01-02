@@ -71,6 +71,16 @@ fn onsets(x: &[f32]) -> Vec<usize> {
     for w in at.windows(2) { assert!(((w[1] - w[0]) as f64 - 19200.0).abs() < 60.0, "{w:?}"); }
     assert!(shared.position() < 4.0);
 }
+#[test] fn an_intro_plays_once_and_then_the_loop_repeats() {
+    // A hit on beat one of bars 1, 2 and 3; bars 2 and 3 repeat. At 120 a bar is two seconds.
+    let s = song(&[("set_song", json!({ "bpm": 120 })), ("add_track", json!({ "instrument": "kit808", "reverb": 0, "volume": 0 })), ("write_clip", json!({ "track": "t1", "start_bar": 1, "bars": 1, "drums": { "rim": "X...X..........." } })), ("write_clip", json!({ "track": "t1", "start_bar": 2, "bars": 2, "drums": { "rim": "X..............." } })), ("set_loop", json!({ "start_bar": 2, "bars": 2 }))]);
+    let shared = Arc::new(Shared::default()); let mut e = Engine::new(shared.clone());
+    shared.send(Msg::Plan(Box::new(Slots::default().plan(&s)))); shared.send(Msg::Play(0.0));
+    let mut out = vec![0f32; 48000 * 2 * 11]; for b in out.chunks_mut(288) { e.process(b); }
+    let at: Vec<f64> = onsets(&mono(&out)).iter().map(|x| *x as f64 / 48000.0).collect();
+    let want = [0.0, 0.5, 2.0, 4.0, 6.0, 8.0, 10.0]; // the second hit of the intro is never heard again
+    assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, b)| (a - at[0] - b).abs() < 0.005), "{at:?}");
+}
 #[test] fn recording_keeps_the_players_timing() {
     // Play on every beat in real time against the engine's clock and see where the notes land.
     let s = song(&[("set_song", json!({ "bpm": 240 })), ("add_track", json!({ "instrument": "piano" }))]);

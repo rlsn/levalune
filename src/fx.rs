@@ -179,6 +179,20 @@ impl CharacterFx {
     }
 }
 
+/// Moves a whole mix to one side, from one position to the next. What was on the other side comes along instead of getting lost,
+/// and like a track, something in the middle grows by 3 dB on its way to the edge.
+pub fn lean(buf: &mut [Frame], from: f32, to: f32) {
+    if from == 0.0 && to == 0.0 { return; }
+    let n = buf.len() as f32;
+    for (i, f) in buf.iter_mut().enumerate() {
+        let p = from + (to - from) * (i + 1) as f32 / n;
+        let ((s, c), k, far) = ((p.abs() * PI / 2.0).sin_cos(), 1.0 / (1.0 + p.abs()).sqrt(), if p > 0.0 { 0 } else { 1 });
+        let moved = f[far];
+        f[1 - far] = (f[1 - far] + moved * s) * k;
+        f[far] = moved * c * k;
+    }
+}
+
 /// How the compressors of the groups and the master, and the limiter, moved while the whole song played. Played back over one part
 /// of the song, they turn it down just as they did in the mix, so that all the parts together are the mix again.
 #[derive(Default)]

@@ -90,7 +90,7 @@ pub struct Section { pub name: String, pub start: f64, pub length: f64,
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Loop { pub on: bool, pub start: f64, pub end: f64 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Master { pub volume: f64, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve> }
+pub struct Master { pub volume: f64, #[serde(default)] pub pan: f64, #[serde(default)] pub eq: Eq, #[serde(default)] pub comp: Comp, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub curves: Vec<Curve> }
 
 /// Tracks that are mixed together first, then shaped as one. They always sit next to each other, and a group without tracks goes away.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,7 +254,7 @@ struct TrackArgs {
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct JoinArgs { tracks: Vec<String>, group: Option<String>, name: Option<String> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-struct GroupArgs { group: String, name: Option<String>, volume: Option<f64>, mute: Option<bool>, solo: Option<bool>, color: Option<String>, eq: Option<EqArgs>, comp: Option<CompArgs> }
+struct GroupArgs { group: String, name: Option<String>, volume: Option<f64>, pan: Option<f64>, mute: Option<bool>, solo: Option<bool>, color: Option<String>, eq: Option<EqArgs>, comp: Option<CompArgs> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct UngroupArgs { group: String }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
@@ -320,7 +320,7 @@ struct BatchArgs { steps: Vec<Step> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
 struct LoopArgs { on: Option<bool>, start_bar: Option<f64>, bars: Option<f64>, start: Option<f64>, end: Option<f64> }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-struct MasterArgs { volume: Option<f64>, eq: Option<EqArgs>, comp: Option<CompArgs> }
+struct MasterArgs { volume: Option<f64>, pan: Option<f64>, eq: Option<EqArgs>, comp: Option<CompArgs> }
 
 fn args<T: DeserializeOwned>(v: &Value) -> Res<T> { serde_json::from_value(v.clone()).map_err(|e| format!("Those settings are not valid: {e}.")) }
 fn set(slot: &mut f64, v: Option<f64>, lo: f64, hi: f64) { if let Some(v) = v.filter(|v| v.is_finite()) { *slot = v.clamp(lo, hi); } }
@@ -355,7 +355,7 @@ impl Song {
         Song {
             version: 1, title: title.into(), bpm: 100.0, time_sig: (4, 4), key: String::new(), next_id: 1, looping: Loop { on: false, start: 0.0, end: 16.0 },
             sections: vec![], tracks: vec![], clips: vec![],
-            master: Master { volume: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 }, curves: vec![] },
+            master: Master { volume: 0.0, pan: 0.0, eq: Eq::default(), comp: Comp { on: true, threshold: -14.0, ratio: 2.0, attack: 0.02, release: 0.2, makeup: 0.0 }, curves: vec![] },
             tempo: vec![], groups: vec![],
         }
     }
@@ -567,7 +567,7 @@ impl Song {
                         let id = self.id("g");
                         let drums = ids.iter().all(|t| self.tracks.iter().any(|x| x.id == *t && x.drums()));
                         let name = name.unwrap_or_else(|| (1..).map(|n| match (drums, n) { (true, 1) => "All drums".into(), (true, n) => format!("All drums {n}"), (_, n) => format!("Group {n}") }).find(|n| self.groups.iter().all(|g| g.name != *n)).unwrap());
-                        self.groups.push(Group { color: COLORS[(self.groups.len() * 3 + 5) % COLORS.len()].into(), id, name, mute: false, solo: false, bus: Master { volume: 0.0, eq: Eq::default(), comp: Comp::default(), curves: vec![] } });
+                        self.groups.push(Group { color: COLORS[(self.groups.len() * 3 + 5) % COLORS.len()].into(), id, name, mute: false, solo: false, bus: Master { volume: 0.0, pan: 0.0, eq: Eq::default(), comp: Comp::default(), curves: vec![] } });
                         self.groups.len() - 1
                     }
                 };
@@ -581,7 +581,7 @@ impl Song {
                 self.guard_group(i, by)?;
                 let g = &mut self.groups[i];
                 if let Some(n) = a.name.map(|n| cut(&n, 60)).filter(|n| !n.is_empty()) { g.name = n; }
-                set(&mut g.bus.volume, a.volume, -60.0, 6.0);
+                set(&mut g.bus.volume, a.volume, -60.0, 6.0); set(&mut g.bus.pan, a.pan, -1.0, 1.0);
                 (g.mute, g.solo) = (a.mute.unwrap_or(g.mute), a.solo.unwrap_or(g.solo));
                 if let Some(c) = a.color.filter(|c| is_color(c)) { g.color = c; }
                 set_eq(&mut g.bus.eq, a.eq); set_comp(&mut g.bus.comp, a.comp);
@@ -730,7 +730,7 @@ impl Song {
             }
             "set_master" => {
                 let a: MasterArgs = args(v)?;
-                set(&mut self.master.volume, a.volume, -60.0, 6.0);
+                set(&mut self.master.volume, a.volume, -60.0, 6.0); set(&mut self.master.pan, a.pan, -1.0, 1.0);
                 set_eq(&mut self.master.eq, a.eq);
                 set_comp(&mut self.master.comp, a.comp);
                 Ok("Updated the master.".to_string().into())
@@ -791,7 +791,7 @@ impl Song {
                 };
                 let master = a.track.eq_ignore_ascii_case("master");
                 let group = if master || self.track_at(&a.track).is_ok() { None } else { self.group_at(&a.track).ok() };
-                if (master || group.is_some()) && !matches!(a.setting, Knob::Volume | Knob::LowCut | Knob::HighCut) { return Err("The master and groups can change volume, low_cut and high_cut.".into()); }
+                if (master || group.is_some()) && matches!(a.setting, Knob::Reverb | Knob::Delay) { return Err("The master and groups can change volume, pan, low_cut and high_cut.".into()); }
                 let (name, curves) = if master { ("the whole mix".to_string(), &mut self.master.curves) } else if let Some(g) = group { self.guard_group(g, by)?; let g = &mut self.groups[g]; (format!("the group \"{}\"", g.name), &mut g.bus.curves) } else { let i = self.track_at(&a.track)?; self.guard(i, by)?; let t = &mut self.tracks[i]; (format!("\"{}\"", t.name), &mut t.curves) };
                 let set = a.setting.name();
                 if points.is_empty() { curves.retain(|c| c.set != a.setting); return Ok(format!("Removed the {set} changes on {name}.").into()); }
@@ -1009,7 +1009,8 @@ impl Song {
         if !self.sections.is_empty() { let _ = writeln!(o, "Sections: {}", self.sections.iter().map(|s| format!("{} (bar {}, {} bars)", s.name, self.at(s.start), round(s.length / bar)) + &if s.key.is_empty() { String::new() } else { format!(" in {}", s.key) }).collect::<Vec<_>>().join(", ")); }
         if !self.tempo.is_empty() { let _ = writeln!(o, "Tempo changes: {}", self.tempo.iter().map(|t| format!("{} BPM {} bar {}", t.bpm, if t.gradual { "reached gradually by" } else { "from" }, self.at(t.at))).collect::<Vec<_>>().join(", ")); }
         let lines = |curves: &[Curve]| curves.iter().map(|c| format!("  {} changes over time (bar value): {}\n", c.set.name(), c.points.iter().map(|p| format!("{} {}", self.at(p.0), round(p.1))).collect::<Vec<_>>().join("; "))).collect::<String>();
-        if !self.master.curves.is_empty() { let _ = write!(o, "Master\n{}", lines(&self.master.curves)); }
+        let side = |pan: f64| if pan == 0.0 { String::new() } else { format!("pan {pan}, ") };
+        if !self.master.curves.is_empty() || self.master.pan != 0.0 || self.master.volume != 0.0 { let _ = write!(o, "Master: {}{} dB\n{}", side(self.master.pan), self.master.volume, lines(&self.master.curves)); }
         if self.tracks.is_empty() { o.push_str("No tracks yet.\n"); }
         let shape = |eq: &Eq, comp: &Comp| {
             let mut o = format!("EQ low {}/mid {}@{}Hz/high {}", eq.low, eq.mid, eq.mid_freq, eq.high);
@@ -1022,7 +1023,7 @@ impl Song {
         let mut inside = None;
         for t in &self.tracks {
             if t.group != inside && let Some(g) = self.group(t) {
-                let _ = writeln!(o, "\nGroup {} \"{}\" of {}: {} dB, {}{}{}", g.id, g.name, self.tracks.iter().filter(|x| x.group == t.group).map(|x| x.id.as_str()).collect::<Vec<_>>().join(", "), g.bus.volume, shape(&g.bus.eq, &g.bus.comp), if g.mute { ", MUTED" } else { "" }, if g.solo { ", SOLO" } else { "" });
+                let _ = writeln!(o, "\nGroup {} \"{}\" of {}: {} dB, {}{}{}{}", g.id, g.name, self.tracks.iter().filter(|x| x.group == t.group).map(|x| x.id.as_str()).collect::<Vec<_>>().join(", "), g.bus.volume, side(g.bus.pan), shape(&g.bus.eq, &g.bus.comp), if g.mute { ", MUTED" } else { "" }, if g.solo { ", SOLO" } else { "" });
                 o.push_str(&lines(&g.bus.curves));
             }
             inside = t.group.clone();

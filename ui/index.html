@@ -9,11 +9,12 @@
 <body>
 <header id="bar">
   <div class="group">
-    <button id="songs" class="plain" title="Your songs">Songs</button>
-    <input id="title" aria-label="Song title" maxlength="80" spellcheck="false">
-    <button id="versions" class="plain" title="Save this song as a version, or switch to another one">Versions</button>
+    <button id="songs" class="plain" title="Your projects" aria-expanded="false">Projects</button>
+    <input id="title" aria-label="Project name" maxlength="80" spellcheck="false">
+    <button id="versions" class="plain" title="Save this project as a version, or switch to another one">Versions</button>
   </div>
   <div class="group transport">
+    <button id="start" title="Back to the beginning (Home)" aria-label="Back to the beginning"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h2v10H3zM13 3v10L6 8z"/></svg></button>
     <button id="play" title="Play or stop (Space)" aria-label="Play">
       <svg viewBox="-26 -26 52 52" aria-hidden="true"><circle r="24" class="dark"/><path id="phase" class="lit"/><path id="icon" class="icon"/></svg>
     </button>
@@ -46,6 +47,10 @@
     <nav><button data-tab="notes">Notes</button><button data-tab="sound">Sound</button><span id="what"></span><div id="opts"></div><button id="shut" class="plain">Close</button></nav>
     <div id="pane"></div>
   </section>
+  <section id="library" aria-label="Projects" hidden>
+    <div class="top"><h1>Projects</h1><input id="seek" type="search" placeholder="Search" aria-label="Search projects"><button id="fresh" class="go">New project</button><button id="leave" class="plain">Close</button></div>
+    <div id="cards"></div>
+  </section>
 </main>
 <footer>
   <div id="live"></div>
@@ -54,6 +59,7 @@
   <button id="status" class="plain" title="Sound output"></button>
 </footer>
 <div id="menu" popover></div>
+<dialog id="sure" aria-labelledby="sureHead"><h2 id="sureHead"></h2><p></p><form method="dialog"><button value="" autofocus>Cancel</button><button value="yes" class="bad"></button></form></dialog>
 <div id="toast" role="status"></div>
 <input id="file" type="file" accept=".mid,.midi,audio/midi" hidden>
 <input id="pack" type="file" accept=".sf2" hidden>

@@ -70,6 +70,8 @@ pub fn recall(dir: &Path, song: &str) -> (Vec<Past>, Vec<Past>) {
     undo.reverse(); redo.reverse();
     (undo, redo)
 }
+/// What this module keeps for a song.
+pub fn files(dir: &Path, song: &str) -> Vec<PathBuf> { [undo_file(dir, song), folder(dir, song)].into_iter().filter(|p| p.exists()).collect() }
 /// Writes next to the old file first, so a crash never leaves half of it.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");

@@ -9,7 +9,7 @@ A MIDI studio you share with your AI agent. Hum a tune, play a few notes or desc
 
 ![Levalune with a seven-part song open on the timeline](art/screenshot.png)
 
-> **Early preview.** Levalune runs on Windows 10 and 11 only. It works with notes, not recorded audio, and does not load VST plugins. Songs export as MIDI for Ableton and other studios, or as WAV.
+> **Early preview.** Levalune runs on Windows 10 and 11 only. It works with notes, not recorded audio, and does not load VST plugins. Projects export as MIDI for Ableton and other studios, or as WAV.
 
 ## Install
 
@@ -49,14 +49,16 @@ What agents get:
 - **Playing:** MIDI keyboards connect by themselves. Without one, turn on Computer keys at the bottom of the window: `A` to `K` play notes, `Z` and `X` change octave.
 - **Humming:** press Hum, wait for the count, and hum one note at a time with the click. Levalune writes the tune down as notes on the selected track and throws the sound away. The song stays quiet meanwhile, because the microphone would hear it too; with headphones you can turn it back on in Settings.
 - **Selecting:** drag across empty timeline to mark bars on one or more tracks, or hold `Shift` to start the drag on a block. `Ctrl`-click picks several blocks. Then move, copy or delete them together, or ask your agent to change "this".
+- **Projects:** press Projects to see everything you have made as a grid of cards. Click one to hear it, click again to stop, and press Open, or double-click, to work on it. Whatever was open is saved first. Right-click a card to delete the project; it goes to the Recycle Bin with its versions and undo steps.
 - **Versions:** save the song under a name before you try something, and switch between versions while it plays. Undo also still works after you close Levalune.
 - **Making sounds:** ask your agent for one, such as "a lo-fi electric piano stacked on a pad". It layers up to four sounds into one instrument you can play, with wobble, drive, a guitar amp, grit, hiss and chorus. It can also build sounds from nothing with the synth: bells, talking basses, wobbles, choirs, chip sounds, or a new kick for your drum kit. Adjust those yourself in the track's sound panel, and save the ones you like under My instruments.
-- **Groups:** `Ctrl`-click or `Shift`-click track names, then press Group or `Ctrl+G`. The group gets its own volume, EQ, compression, mute and solo, and folds away with the arrow. A track's sound panel moves it in or out.
+- **Volume and pan:** every track and group has a volume and a left / right slider on its row, and Master in the top left corner has both for the whole song. Double-click a left / right slider to centre it.
+- **Groups:** `Ctrl`-click or `Shift`-click track names, then press Group or `Ctrl+G`. The group gets its own volume, pan, EQ, compression, mute and solo, and folds away with the arrow. A track's sound panel moves it in or out.
 - **Sounds:** besides the built-in synths, Levalune plays the recorded instruments that come with Windows, and any SoundFont (`.sf2`) you drop on the window. If you publish music, check the licence of the sounds you used.
-- **Shortcuts:** `Space` plays, `R` records, `H` hums, `Q` toggles the loop. `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste blocks, marked bars, or the selected notes in the note editor; paste lands where you last clicked. `Ctrl+D` duplicates.
+- **Shortcuts:** `Space` plays, `Home` goes back to the beginning, `R` records, `H` hums, `Q` toggles the loop. Play starts at the cursor; from before the loop, it plays the intro once and then repeats the loop. `Ctrl+C`, `Ctrl+X` and `Ctrl+V` copy, cut and paste blocks, marked bars, or the selected notes in the note editor; paste lands where you last clicked. `Ctrl+D` duplicates.
 - **WAV:** Export saves the mix as you hear it. Under *WAV with options* you can save the marked bars as a loop that repeats without a gap, with or without the intro before it; get a file for each track or group, all lined up; and choose the format and loudness. Agents can do all of this too.
 - **Ableton:** Export, MIDI, all tracks. Drag the file in and each part gets its own track. Ableton calls middle C "C3" where Levalune says "C4"; the notes are the same.
-- **Your songs** save themselves in `Documents\Levalune`, with exports, versions, sound packs and your saved instruments in folders beside them. Removing Levalune leaves them there.
+- **Your projects** save themselves in `Documents\Levalune`, with exports, versions, sound packs and your saved instruments in folders beside them. Removing Levalune leaves them there.
 
 ## Build it yourself
 
@@ -67,7 +69,7 @@ cargo build --release
 target\release\levalune.exe
 ```
 
-A copy built this way keeps its songs in `songs/`, which Git ignores. Agents opened in this folder are connected already, through `.mcp.json` and `.codex/config.toml`; Codex reads the second only in folders you trust.
+A copy built this way keeps its projects in `songs/`, which Git ignores. Agents opened in this folder are connected already, through `.mcp.json` and `.codex/config.toml`; Codex reads the second only in folders you trust.
 
 `cargo test --release` runs the tests. `cargo run --release --bin latency` measures the delay on your PC, and `latency beep` plays through each output in turn to show which one you can hear. `levalune-app --headless` never opens a window and `--silent` never makes a sound. Pushing a tag such as `v0.1.0` builds the installer (`installer/levalune.iss`) and drafts a release.
 

@@ -87,6 +87,8 @@ impl News {
 pub struct App {
     pub shared: Arc<Shared>, pub tx: broadcast::Sender<String>, pub clients: AtomicUsize, pub agents: Mutex<Agents>,
     /// Opens the window, when this Levalune is able to have one.
+    /// Takes the files of a deleted project to where the user can get them back. Without it they are gone for good.
+    pub bin: OnceLock<fn(&[PathBuf]) -> Res<()>>,
     pub window: OnceLock<Box<dyn Fn() + Send + Sync>>, sound: AtomicBool, shown: AtomicBool,
     inner: Mutex<Inner>, opening: Mutex<()>, stream: Mutex<Option<Stream>>, audio_error: Mutex<String>, pub inputs: Mutex<Vec<String>>, dir: PathBuf,
 }
@@ -138,7 +140,7 @@ impl App {
         recipe::scan(&dir.join("instruments"));
         let settings: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = Arc::new(App {
-            shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), opening: Mutex::default(), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
+            shared: Arc::default(), tx: broadcast::channel(4096).0, clients: AtomicUsize::new(0), agents: Default::default(), window: OnceLock::new(), bin: OnceLock::new(), sound: AtomicBool::new(false), shown: AtomicBool::new(false), opening: Mutex::default(), stream: Mutex::new(None), audio_error: Mutex::default(), inputs: Mutex::default(),
             inner: Mutex::new(Inner { song: Song::default(), file: stamp(), undo: vec![], redo: vec![], slots: Slots::default(), armed: None, settings: settings.clone(), rec: None, cue: 0.0, dirty: false, was_playing: false, selected: Selection::default(), take: None, news: News::default(), version: None, past: false, told: (false, false) }), dir,
         });
         if let Some(id) = &settings.last { let _ = app.open(id, ""); }
@@ -214,14 +216,14 @@ impl App {
         self.shared.send(Msg::Live(i.armed.as_ref().and_then(|a| i.slots.slot(a))));
     }
     fn song_message(&self, i: &Inner, by: Option<By>, id: Option<&str>) -> Value {
-        json!({ "t": "song", "song": i.song, "undo": i.undo.last().map(|s| &s.label), "redo": i.redo.last().map(|s| &s.label), "armed": i.armed, "by": by, "id": id })
+        json!({ "t": "song", "song": i.song, "undo": i.undo.last().map(|s| &s.label), "redo": i.redo.last().map(|s| &s.label), "armed": i.armed, "file": i.file, "by": by, "id": id })
     }
     fn changed(&self, i: &mut Inner, by: Option<By>, id: Option<&str>) { i.dirty = true; i.past = true; self.plan(i); self.tell(self.song_message(i, by, id)); }
 
     pub fn state(&self) -> Value {
         let i = self.inner();
         let mut v = self.song_message(&i, None, None);
-        v["settings"] = json!(i.settings); v["file"] = json!(i.file); v["audio"] = self.audio(); v["inputs"] = json!(*self.inputs.lock().unwrap());
+        v["settings"] = json!(i.settings); v["audio"] = self.audio(); v["inputs"] = json!(*self.inputs.lock().unwrap());
         v["pos"] = json!(self.shared.position()); v["cli"] = json!(std::env::current_exe().map(|p| p.with_file_name(if cfg!(windows) { "levalune.exe" } else { "levalune" }).display().to_string()).unwrap_or_default());
         v["instruments"] = instruments();
         v["drums"] = crate::instruments::DRUMS.iter().map(|d| json!({ "name": d.0, "p": d.1 })).collect();
@@ -267,7 +269,8 @@ impl App {
                 if i.rec.is_some() { return ok("Recording."); }
                 let mut from = a["from"].as_f64().unwrap_or(i.cue);
                 let l = i.song.looping;
-                if l.on && !(l.start..l.end).contains(&from) { from = l.start; }
+                // From before the loop, the song plays into it: an intro, then the part that repeats.
+                if l.on && from >= l.end { from = l.start; }
                 if !l.on && from >= i.song.end() { from = 0.0; }
                 i.cue = from;
                 self.shared.send(Msg::Metronome(false));
@@ -302,13 +305,13 @@ impl App {
                 let r = match a["name"].as_str() { Some(n) => recipe::Recipe { name: n.into(), ..r }, None => r }.clean()?;
                 let name = recipe::keep(&self.dir.join("instruments"), r, a["replace"] == true)?;
                 self.tell(json!({ "t": "sounds", "instruments": instruments() }));
-                Ok(Done { text: format!("Saved \"{name}\" in My instruments, for every song. Its id is {}{name}.", recipe::MINE), id: Some(format!("{}{name}", recipe::MINE)) })
+                Ok(Done { text: format!("Saved \"{name}\" in My instruments, for every project. Its id is {}{name}.", recipe::MINE), id: Some(format!("{}{name}", recipe::MINE)) })
             }
             "forget_instrument" => {
                 if by != By::User { return Err("Only the user can remove a saved instrument.".into()); }
                 recipe::forget(&self.dir.join("instruments"), a["name"].as_str().unwrap_or(""))?;
                 self.tell(json!({ "t": "sounds", "instruments": instruments() }));
-                ok("Removed. Songs that use it keep their own copy.")
+                ok("Removed. Projects that use it keep their own copy.")
             }
             "arm" => {
                 let mut i = self.inner();
@@ -333,8 +336,9 @@ impl App {
                 if reopen && self.stream.lock().unwrap().as_ref().is_none_or(|s| s.info.device != "Silent") { self.open_audio(); }
                 ok("Saved.")
             }
-            "new_song" => { self.stop(); self.save(); self.keep_history(); self.load(Song::default(), stamp(), who(group)); ok("Started a new song.") }
+            "new_song" => { self.stop(); self.save(); self.keep_history(); self.load(Song::default(), stamp(), who(group)); ok("Started a new project.") }
             "open_song" => { self.stop(); self.save(); self.keep_history(); self.open(a["id"].as_str().unwrap_or(""), who(group))?; ok("Opened.") }
+            "delete_song" => { if by != By::User { return Err("Only the user can delete a project.".into()); } self.delete(a["id"].as_str().unwrap_or("")) }
             "songs" => Err("Use the song list.".into()),
             _ => self.edit(name, a, by, group),
         }
@@ -507,7 +511,7 @@ impl App {
         if !i.dirty { return; }
         match write(&self.dir.join(format!("{}.json", i.file)), &serde_json::to_vec(&i.song).unwrap_or_default()) {
             Ok(()) => { i.dirty = false; if i.settings.last.as_ref() != Some(&i.file) { i.settings.last = Some(i.file.clone()); self.keep_settings(&i); } }
-            Err(e) => self.tell(json!({ "t": "note", "text": format!("The song could not be saved: {e}") })),
+            Err(e) => self.tell(json!({ "t": "note", "text": format!("The project could not be saved: {e}") })),
         }
     }
     /// Writes the undo history down, so it is still there after Levalune closes.
@@ -581,7 +585,7 @@ impl App {
     fn load(&self, song: Song, file: String, who: &str) {
         let mut i = self.inner();
         i.selected = Selection::default(); i.take = None; i.version = None;
-        i.news.add(who, format!("Opened the song \"{}\".", song.title));
+        i.news.add(who, format!("Opened the project \"{}\".", song.title));
         i.armed = song.tracks.first().map(|t| t.id.clone());
         (i.song, i.file, i.cue) = (song, file, 0.0); i.dirty = false; i.past = false;
         let (undo, redo) = history::recall(&self.dir, &i.file);
@@ -595,19 +599,46 @@ impl App {
         self.tell(m);
     }
     fn open(&self, id: &str, who: &str) -> Res<()> {
-        if !valid(id) { return Err("That song could not be found.".into()); }
-        let b = std::fs::read(self.dir.join(format!("{id}.json"))).map_err(|_| "That song could not be found.")?;
-        let song = serde_json::from_slice(&b).map_err(|_| "That song file is damaged.")?;
+        if !valid(id) { return Err("That project could not be found.".into()); }
+        let b = std::fs::read(self.dir.join(format!("{id}.json"))).map_err(|_| "That project could not be found.")?;
+        let song = serde_json::from_slice(&b).map_err(|_| "That project file is damaged.")?;
         self.load(song, id.into(), who);
         Ok(())
     }
+    /// Deletes a project with its versions and undo history. If it is the open one, an empty one takes its place.
+    fn delete(&self, id: &str) -> Res<Done> {
+        if self.recording() { return Err("Stop recording first.".into()); }
+        let file = self.dir.join(format!("{id}.json"));
+        if !valid(id) || id == "settings" || !file.exists() { return Err("That project could not be found.".into()); }
+        let open = self.inner().file == id;
+        if open {
+            // What gets deleted is complete, so getting it back loses nothing.
+            self.close();
+            self.load(Song::default(), stamp(), "");
+        }
+        let all: Vec<PathBuf> = std::iter::once(file).chain(history::files(&self.dir, id)).collect();
+        let gone = match self.bin.get() {
+            Some(f) => f(&all),
+            None => all.iter().try_for_each(|p| if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }).map_err(|e| format!("The project could not be deleted: {e}")),
+        };
+        // Still there, so the user goes on where they were.
+        if let Err(e) = gone { if open { let _ = self.open(id, ""); } return Err(e); }
+        Ok(Done::from("Deleted.".to_string()))
+    }
+    /// Every saved project, newest first, with enough to draw it: where each track plays, and how long it is.
     pub fn list(&self) -> Value {
         let mut all: Vec<(u64, Value)> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|e| {
             let id = e.file_name().to_str()?.strip_suffix(".json")?.to_string();
             if id == "settings" || !valid(&id) { return None; }
             let when = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-            let v: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
-            Some((when, json!({ "id": id, "title": v["title"], "when": when, "tracks": v["tracks"].as_array().map_or(0, Vec::len) })))
+            let b = std::fs::read(e.path()).ok()?;
+            // One that cannot be opened is still listed, so that nobody thinks it is gone.
+            let Ok(s) = serde_json::from_slice::<Song>(&b) else {
+                let v: Value = serde_json::from_slice(&b).ok()?;
+                return Some((when, json!({ "id": id, "title": v["title"], "when": when, "tracks": v["tracks"].as_array().map_or(0, Vec::len) })));
+            };
+            let rows: Vec<Value> = s.tracks.iter().map(|t| json!([t.color, s.clips.iter().filter(|c| c.track == t.id).map(|c| (c.start, c.length)).collect::<Vec<_>>()])).collect();
+            Some((when, json!({ "id": id, "title": s.title, "when": when, "tracks": s.tracks.len(), "bpm": s.bpm, "key": s.key, "end": s.end(), "secs": s.tempo().seconds(0.0, s.end()), "rows": rows })))
         }).collect();
         all.sort_by_key(|a| std::cmp::Reverse(a.0));
         all.into_iter().map(|a| a.1).collect()

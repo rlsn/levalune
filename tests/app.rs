@@ -17,6 +17,60 @@ fn app(name: &str) -> (Arc<App>, std::path::PathBuf) { let d = std::env::temp_di
     assert_eq!(t[1].iter().map(|n| (n.p, n.s)).collect::<Vec<_>>(), [(64, 0.0)]);
     assert_eq!((t[2][0].s, t[2][0].d), (2.0, 1.0));
 }
+#[test] fn every_project_can_be_drawn_and_told_apart() {
+    let (a, dir) = app("shelf");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
+    c("set_song", json!({ "title": "Tide", "bpm": 120, "key": "D minor" }));
+    c("add_track", json!({ "instrument": "pad" })); c("add_track", json!({ "instrument": "bass" }));
+    c("write_clip", json!({ "track": "t1", "start_bar": 2, "bars": 3, "notes": "0 4 D3 70" }));
+    a.save();
+    std::fs::write(dir.join("abc.json"), br#"{"title":"Broken","tracks":[1]}"#).unwrap();
+    let all = a.list(); let find = |t: &str| all.as_array().unwrap().iter().find(|p| p["title"] == t).unwrap();
+    let p = find("Tide");
+    assert_eq!((&p["id"], &p["tracks"], &p["key"], &p["secs"]), (&a.state()["file"], &json!(2), &json!("D minor"), &json!(8.0)));
+    assert_eq!((&p["rows"][0][1], &p["rows"][1][1]), (&json!([[4.0, 12.0]]), &json!([])));
+    assert!(find("Broken")["rows"].is_null()); // still listed, so that nobody thinks it is gone
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn deleting_a_project_takes_all_of_it_and_nothing_else() {
+    let (a, dir) = app("bin");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None);
+    let make = |t: &str| { c("new_song", json!({})).unwrap(); c("set_song", json!({ "title": t })).unwrap(); c("add_track", json!({ "instrument": "pad" })).unwrap(); c("save_version", json!({})).unwrap(); a.save(); a.keep_history(); a.state()["file"].as_str().unwrap().to_string() };
+    let (one, two) = (make("One"), make("Two"));
+    let left = |id: &str| [format!("{id}.json"), format!("{id}.undo.jsonl"), format!("versions/{id}")].iter().filter(|f| dir.join(f).exists()).count();
+    assert_eq!((left(&one), left(&two)), (3, 3));
+    for id in ["", "settings", "../x", "nope"] { assert!(c("delete_song", json!({ "id": id })).is_err()); }
+    assert!(a.command("delete_song", &json!({ "id": one }), By::Ai, None).is_err()); // agents cannot
+    c("delete_song", json!({ "id": one })).unwrap();
+    assert_eq!((left(&one), left(&two), a.song().title.as_str()), (0, 3, "Two"));
+    // The open one, with a change that is not saved yet: it must not write itself back.
+    c("set_song", json!({ "bpm": 99 })).unwrap();
+    c("delete_song", json!({ "id": two })).unwrap();
+    a.close();
+    assert_eq!((left(&two), a.song().tracks.len(), a.list().as_array().unwrap().len()), (0, 0, 0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn a_project_that_cannot_be_deleted_stays_open() {
+    let (a, dir) = app("stuck");
+    let _ = a.bin.set(|_| Err("No.".into()));
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None);
+    c("set_song", json!({ "title": "Tide" })).unwrap(); c("add_track", json!({ "instrument": "pad" })).unwrap();
+    let id = a.state()["file"].clone();
+    assert_eq!(c("delete_song", json!({ "id": id })).unwrap_err(), if a.list().as_array().unwrap().is_empty() { "That project could not be found." } else { "No." });
+    a.save();
+    assert_eq!(c("delete_song", json!({ "id": id })).unwrap_err(), "No.");
+    assert_eq!((&a.state()["file"], a.song().title.as_str(), a.song().tracks.len(), a.state()["undo"].is_null()), (&id, "Tide", 1, false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test] fn play_starts_at_the_cursor_even_before_the_loop() {
+    let (a, _) = app("intro");
+    let c = |n: &str, v: Value| a.command(n, &v, By::User, None).unwrap();
+    c("set_loop", json!({ "on": true, "start_bar": 3, "bars": 2 }));
+    for (bar, from) in [(1, 1), (2, 2), (4, 4), (5, 3), (9, 3)] { // past the loop there is nothing to play into
+        c("seek", json!({ "to": (bar - 1) * 4 })); c("play", json!({})); c("stop", json!({}));
+        assert!(a.now().contains(&format!("cursor at bar {from}.")), "bar {bar}: {}", a.now());
+    }
+}
 #[test] fn free_recording_rounds_to_whole_bars_and_can_stay_loose() {
     let e = [ev(true, 50, -1.0), ev(false, 50, -0.8), ev(true, 60, 0.13), ev(false, 60, 4.6)];
     let (t, len) = takes(&e, None, 4.0, 0.0, 9.0);

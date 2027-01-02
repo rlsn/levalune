@@ -20,9 +20,9 @@ use std::time::Instant;
 const VOICES: usize = 64;
 
 /// The song boiled down to what playback needs.
-pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub buses: Vec<Bus>, pub master: (f32, Eq, Comp, Vec<Curve>) }
+pub struct Plan { pub tempo: Tempo, pub bar: f64, pub beat: f64, pub looping: Option<(f64, f64)>, pub end: f64, pub strips: Vec<Strip>, pub buses: Vec<Bus>, pub master: (f32, Eq, Comp, Vec<Curve>, f64) }
 /// A group, which its tracks play into.
-pub struct Bus { pub slot: usize, volume: f64, eq: Eq, comp: Comp, curves: Vec<Curve> }
+pub struct Bus { pub slot: usize, volume: f64, pan: f64, eq: Eq, comp: Comp, curves: Vec<Curve> }
 pub struct Strip { pub slot: usize, bus: Option<usize>, sound: Sound, character: Character, on: bool, volume: f64, pan: f64, gain: [f32; 2], eq: Eq, comp: Comp, reverb: f32, delay: f32, curves: Vec<Curve>, notes: Vec<Note> }
 /// What a track plays with: usually one sound, or a few played as one.
 #[derive(Clone, Copy)]
@@ -66,6 +66,14 @@ fn gains(on: bool, volume: f64, pan: f64) -> [f32; 2] {
     let a = (pan as f32 + 1.0) * std::f32::consts::FRAC_PI_4;
     [g * a.cos() * std::f32::consts::SQRT_2, g * a.sin() * std::f32::consts::SQRT_2]
 }
+/// Where a group or the whole mix sits between left and right now, and where it gets to in this chunk.
+fn glide(side: &mut Option<f32>, pan: f64, curves: &[Curve], beat: f64) -> (f32, f32) {
+    let goal = value(curves, Knob::Pan, beat).unwrap_or(pan) as f32;
+    let was = side.unwrap_or(goal);
+    let now = if (goal - was).abs() < 1e-4 { goal } else { was + (goal - was) * 0.3 };
+    *side = Some(now);
+    (was, now)
+}
 /// The EQ with any moving cut filters where they are right now.
 fn eq_at(eq: &Eq, curves: &[Curve], beat: f64) -> Eq {
     let (low, high) = (value(curves, Knob::LowCut, beat), value(curves, Knob::HighCut, beat));
@@ -96,11 +104,11 @@ impl Slots {
                 eq: t.eq.clone(), comp: t.comp.clone(), reverb: t.reverb as f32, delay: t.delay as f32, notes: song.track_notes(&t.id),
             })
         }).collect();
-        let buses = song.groups.iter().filter_map(|g| Some(Bus { slot: *self.1.get(&g.id)?, volume: g.bus.volume, eq: g.bus.eq.clone(), comp: g.bus.comp.clone(), curves: hold(&g.bus.curves) })).collect();
+        let buses = song.groups.iter().filter_map(|g| Some(Bus { slot: *self.1.get(&g.id)?, volume: g.bus.volume, pan: g.bus.pan, eq: g.bus.eq.clone(), comp: g.bus.comp.clone(), curves: hold(&g.bus.curves) })).collect();
         Plan {
             tempo: song.tempo(), bar: song.bar(), beat: 4.0 / song.time_sig.1 as f64, looping: song.looping.on.then_some((song.looping.start, song.looping.end)), end: song.end(), strips, buses,
             // Tracks start at -6 dB to leave room for more; bring the finished mix back up. The limiter catches the rest.
-            master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone(), hold(&song.master.curves)),
+            master: (db(song.master.volume as f32 + 5.0), song.master.eq.clone(), song.master.comp.clone(), hold(&song.master.curves), song.master.pan),
         }
     }
     pub fn slot(&self, id: &str) -> Option<usize> { self.0.get(id).copied() }
@@ -152,7 +160,7 @@ impl Default for Channel { fn default() -> Self { Channel { voices: std::array::
 
 /// What a group needs to remember, and what its tracks played: the sound itself, and their shares for the reverb and the echoes.
 #[derive(Default)]
-struct BusFx { eq: [EqFx; 3], comp: CompFx, gain: Option<f32>, bufs: [[[f32; 2]; CHUNK]; 3] }
+struct BusFx { eq: [EqFx; 3], comp: CompFx, gain: Option<f32>, side: Option<f32>, bufs: [[[f32; 2]; CHUNK]; 3] }
 
 #[derive(PartialEq, Clone, Copy)]
 enum State { Stopped, Counting, Playing }
@@ -160,7 +168,7 @@ enum State { Stopped, Counting, Playing }
 pub struct Engine {
     shared: Arc<Shared>, stats: Option<Arc<Stats>>, bank: Arc<Bank>, rate: f32,
     plan: Box<Plan>, channels: Box<[Channel]>, buses: Box<[BusFx]>, reverb: Reverb, delay: Delay, eq: EqFx, comp: CompFx, limiter: Limiter,
-    state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, click: (f32, f32, f32),
+    state: State, recording: bool, pos: f64, taken: f64, metronome: bool, master: f32, side: Option<f32>, click: (f32, f32, f32),
     live: Option<usize>, held: [bool; 128], waiting: [bool; 128], pedal: bool, seed: u32, still: bool, marked: usize,
     /// For exports of one part: how the whole mix was turned down. `deaf` says that the note being started is not in that part.
     tape: Tape, deaf: bool,
@@ -175,7 +183,7 @@ impl Engine {
         Engine {
             shared, stats: None, bank: bank::get(), rate, plan: Box::new(Slots::default().plan(&Song::default())), channels: (0..MAX_TRACKS).map(|_| Channel::default()).collect(), buses: (0..MAX_TRACKS).map(|_| BusFx::default()).collect(),
             reverb: Reverb::new(rate), delay: Delay::new(rate), eq: EqFx::default(), comp: CompFx::default(), limiter: Limiter::default(),
-            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0, tape: Tape::Off, deaf: false,
+            state: State::Stopped, recording: false, pos: 0.0, taken: 0.0, metronome: false, master: 0.0, side: None, click: (0.0, 0.0, 0.0), live: None, held: [false; 128], waiting: [false; 128], pedal: false, seed: 77, still: false, marked: 0, tape: Tape::Off, deaf: false,
         }
     }
 
@@ -371,6 +379,9 @@ impl Engine {
             let eq = if b.curves.is_empty() { b.eq.clone() } else { eq_at(&b.eq, &b.curves, self.pos) };
             for (fx, buf) in fx.eq.iter_mut().zip(&mut fx.bufs) { fx.run(&eq, self.rate, &mut buf[..n]); }
             let (squeeze, step) = self.tape.compress(&mut fx.comp, &b.comp, self.rate, &mut fx.bufs[0][..n]);
+            // The reverb and the echoes fill the room from the middle, wherever the sound comes from.
+            let (from, at) = glide(&mut fx.side, b.pan, &b.curves, self.pos);
+            lean(&mut fx.bufs[0][..n], from, at);
             let to = b.volume + value(&b.curves, Knob::Volume, self.pos).unwrap_or(0.0);
             let goal = if to > -59.9 { db(to as f32) } else { 0.0 };
             let was = fx.gain.unwrap_or(goal);
@@ -400,6 +411,8 @@ impl Engine {
         let (from, to) = (self.master, if (goal - self.master).abs() < 1e-5 { goal } else { self.master + (goal - self.master) * 0.3 });
         for (i, f) in mix.iter_mut().enumerate() { let g = from + (to - from) * (i + 1) as f32 / n as f32; f[0] *= g; f[1] *= g; }
         self.master = to;
+        let (from, at) = glide(&mut self.side, self.plan.master.4, moving, self.pos);
+        lean(mix, from, at);
         if self.click.2 > 1e-4 { for f in mix.iter_mut() { self.click.0 = (self.click.0 + self.click.1 / self.rate).fract(); let x = (std::f32::consts::TAU * self.click.0).sin() * self.click.2; self.click.2 *= 0.9988; f[0] += x; f[1] += x; } }
         self.tape.limit(&mut self.limiter, self.rate, mix);
         let mut peak = 0f32;

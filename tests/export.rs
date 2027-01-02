@@ -50,6 +50,7 @@ fn piece(name: &str) -> Desk {
     }
     d.t("group_tracks", json!({ "tracks": ["Drums", "Bass"], "name": "Rhythm" }));
     d.t("update_group", json!({ "group": "Rhythm", "volume": 5, "comp": { "threshold": -30, "ratio": 6 } }));
+    d.t("update_group", json!({ "group": "Rhythm", "pan": -0.4 })); d.t("set_master", json!({ "pan": 0.25 }));
     d.t("set_loop", json!({ "start_bar": 3, "bars": 4, "on": false }));
     d
 }

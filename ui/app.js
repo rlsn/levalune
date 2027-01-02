@@ -61,7 +61,7 @@ function receive(m) {
     if (m.by === 'user' && m.id && C(m.id) && !before.has(m.id)) { clip = m.id; clips = new Set([clip]); sel = null; if (track !== C(m.id).track) { track = C(m.id).track; cmd('arm', { track }); } }
     if (!track && song.tracks.length) track = S.armed || song.tracks[0].id;
     if (m.by && !m.instruments) for (const c of song.clips) if (!before.has(c.id) || c.id === m.id && m.by === 'ai') land.add(c.id);
-    render();
+    openFile = m.file; render(); nowOn();
   } else if (m.t === 'pos') {
     const was = live; live = m; stampAt = performance.now();
     if (m.recording && !was.recording) fresh = [];
@@ -100,7 +100,7 @@ function gridlines(node, unit) {
   node.style.backgroundSize = `${b}px 100%, ${q}px 100%`;
 }
 function timeline() {
-  const width = Math.ceil(beats() * ppb), g = $('grid');
+  const width = Math.ceil(beats() * ppb), g = $('grid'), stamp = Date.now();
   g.style.width = `${width + HEAD}px`;
   const marks = el('div', { className: 'marks', style: { width: `${width}px` }, onpointerdown: rulerDown });
   const cv = el('canvas'); const dpr = devicePixelRatio || 1, cw = Math.min(width, 16000);
@@ -108,7 +108,7 @@ function timeline() {
   const x = cv.getContext('2d'); x.scale(dpr, dpr); x.font = '12px "Segoe UI"'; x.fillStyle = '#5d617c'; x.strokeStyle = '#b9bdcf';
   const every = [1, 2, 4, 8, 16, 32].find((n) => n * bar() * ppb > 44) || 64;
   for (let i = 0; i * bar() * ppb < cw; i++) { const px = Math.round(i * bar() * ppb) + 0.5; if (i % every === 0) x.fillText(i + 1, px + 4, 34); x.beginPath(); x.moveTo(px, i % every ? 38 : 24); x.lineTo(px, 46); x.stroke(); }
-  marks.append(cv, ...song.sections.map((s) => el('button', { className: 'section', textContent: s.name, title: `Loop ${s.name}${s.key ? ` (${s.key})` : ''}`, style: { left: `${s.start * ppb}px`, width: `${s.length * ppb - 2}px` }, onpointerdown: (e) => e.stopPropagation(), onclick: () => cmd('set_loop', { on: true, start: s.start, end: s.start + s.length }) })));
+  marks.append(cv, ...song.sections.map((s) => el('button', { className: 'section', textContent: s.name, title: `Loop ${s.name}${s.key ? ` (${s.key})` : ''}`, style: { left: `${s.start * ppb}px`, width: `${s.length * ppb - 2}px` }, onpointerdown: (e) => e.stopPropagation(), onclick: () => loopBars(s.start, s.start + s.length) })));
   marks.append(...(song.tempo || []).map((t) => el('span', { className: 'tempo', textContent: `${t.gradual ? '→ ' : ''}${Math.round(t.bpm)}`, title: t.gradual ? `Reaches ${t.bpm} BPM here` : `${t.bpm} BPM from here`, style: { left: `${t.at * ppb}px` } })));
   const L = song.loop;
   marks.append(el('div', { className: `brace${L.on ? ' on' : ''}`, title: 'Drag to move, or drag the ends', style: { left: `${L.start * ppb}px`, width: `${(L.end - L.start) * ppb}px` }, onpointerdown: braceDown }));
@@ -120,9 +120,17 @@ function timeline() {
   });
   const addRow = el('div', { className: 'add' }, el('div', { className: 'head' }, el('button', { textContent: 'Add instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id }).then((d) => d && choose(d.id))) })));
   g.replaceChildren(
-    el('div', { className: 'ruler' }, el('div', { className: 'corner' }, el('button', { className: track === 'master' ? 'on' : '', textContent: 'Mix', title: 'EQ and compression for the whole song', onclick: () => { track = 'master'; tab = 'sound'; render(); } }), el('span', {}, el('button', { textContent: '−', title: 'Zoom out', onclick: () => zoom(1 / 1.4) }), ' ', el('button', { textContent: '+', title: 'Zoom in', onclick: () => zoom(1.4) }))), marks),
+    el('div', { className: 'ruler' }, el('div', { className: 'corner' }, el('button', { id: 'whole', textContent: 'Master', title: 'EQ and compression for the whole song', onclick: () => openTab('sound', 'master') }), el('span', {}, el('button', { textContent: '−', title: 'Zoom out', onclick: () => zoom(1 / 1.4) }), ' ', el('button', { textContent: '+', title: 'Zoom in', onclick: () => zoom(1.4) })), faders('Master volume', song.master, 'master', (a, k) => slide('set_master', a, `song-${k}-${stamp}`))), marks),
     ...rows, addRow, el('div', { id: 'head' }));
   drawRange(); playhead(); land.clear(); if (live.recording) ghost();
+}
+const side = (x) => Math.abs(x) < 0.01 ? 'Centre' : `${Math.round(Math.abs(x) * 100)}% ${x < 0 ? 'L' : 'R'}`;
+// The level and the place between left and right, on the row of a track, a group or the whole song.
+function faders(what, x, m, send) {
+  const at = (v) => `${what === 'Volume' ? 'Pan' : `${what.replace(/ volume$/, '')} pan`}: ${Math.abs(v) < 0.01 ? 'in the middle' : `${Math.round(Math.abs(v) * 100)}% ${v < 0 ? 'left' : 'right'}. Double-click for the middle`}`, pan = (e, v) => { e.target.title = at(v); send({ pan: v }, 'p'); };
+  return el('div', { className: 'vol' }, el('input', { type: 'range', min: -40, max: 6, step: 0.5, value: Math.max(-40, x.volume), title: `${what} ${x.volume} dB`, 'aria-label': what, onpointerdown: hold, oninput: (e) => { e.target.title = `${what} ${e.target.value} dB`; send({ volume: +e.target.value <= -40 ? -60 : +e.target.value }, 'v'); } }),
+    el('input', { type: 'range', className: 'pan', min: -1, max: 1, step: 0.02, value: x.pan || 0, title: at(x.pan || 0), 'aria-label': what === 'Volume' ? 'Left / right' : `${what.replace(/ volume$/, '')} left / right`, onpointerdown: hold, oninput: (e) => { if (Math.abs(e.target.value) < 0.07) e.target.value = 0; pan(e, +e.target.value); }, ondblclick: (e) => { e.target.value = 0; pan(e, 0); } }),
+    el('div', { className: 'meter' }, el('i', { 'data-m': m })));
 }
 // A group's own row, above its tracks. Folded, it shows where they play.
 function busRow(g, width) {
@@ -138,8 +146,7 @@ function busRow(g, width) {
       el('div', { className: 'small' },
         el('button', { className: `m${g.mute ? ' on' : ''}`, textContent: 'M', title: 'Mute the whole group', 'aria-pressed': g.mute, onclick: () => set({ mute: !g.mute }) }),
         el('button', { className: `s${g.solo ? ' on' : ''}`, textContent: 'S', title: 'Solo: hear only this group', 'aria-pressed': g.solo, onclick: () => set({ solo: !g.solo }) })),
-      el('div', { className: 'vol' }, el('input', { type: 'range', min: -40, max: 6, step: 0.5, value: Math.max(-40, g.volume), title: `Volume ${g.volume} dB`, 'aria-label': 'Group volume', onpointerdown: hold, oninput: (e) => { e.target.title = `Volume ${e.target.value} dB`; set({ volume: +e.target.value <= -40 ? -60 : +e.target.value }, group); } }),
-        el('div', { className: 'meter' }, el('i', { 'data-m': g.id })))), lane);
+      faders('Group volume', g, g.id, (a, k) => set(a, `${group}-${k}`))), lane);
 }
 // Ctrl adds a track to those picked, Shift takes every one up to it.
 function pickHead(id, all) {
@@ -169,14 +176,13 @@ function header(t) {
       t.locked ? el('button', { textContent: '🔒', title: 'Locked: agents leave this track alone. Click to unlock.', onclick: () => cmd('update_track', { track: t.id, locked: false }) }) : null,
       el('button', { className: `m${t.mute ? ' on' : ''}`, textContent: 'M', title: 'Mute', 'aria-pressed': t.mute, onclick: () => cmd('update_track', { track: t.id, mute: !t.mute }) }),
       el('button', { className: `s${t.solo ? ' on' : ''}`, textContent: 'S', title: 'Solo: hear only this', 'aria-pressed': t.solo, onclick: () => cmd('update_track', { track: t.id, solo: !t.solo }) })),
-    el('div', { className: 'vol' }, el('input', { type: 'range', min: -40, max: 6, step: 0.5, value: Math.max(-40, t.volume), title: `Volume ${t.volume} dB`, 'aria-label': 'Volume', onpointerdown: hold, oninput: (e) => { e.target.title = `Volume ${e.target.value} dB`; slide('update_track', { track: t.id, volume: +e.target.value <= -40 ? -60 : +e.target.value }, group); } }),
-      el('div', { className: 'meter' }, el('i', { 'data-m': t.id }))));
+    faders('Volume', t, t.id, (a, k) => slide('update_track', { track: t.id, ...a }, `${group}-${k}`)));
 }
 // Redrawing would pull a slider out from under the pointer, so wait for it to be let go.
 function hold() { dragging = true; addEventListener('pointerup', () => setTimeout(() => { dragging = false; if (stale) render(); }, 30), { once: true }); }
 function drawClip(c) {
   const w = Math.max(6, c.length * ppb), t = T(c.track), H = 40;
-  const node = el('div', { className: `clip${clips.has(c.id) ? ' pick' : ''}${land.has(c.id) ? ' new' : ''}`, 'data-clip': c.id, style: { left: `${c.start * ppb}px`, width: `${w}px`, '--c': t.color }, onpointerdown: (e) => clipDown(e, c), ondblclick: () => { pickClip(c.id); tab = 'notes'; render(); } },
+  const node = el('div', { className: `clip${clips.has(c.id) ? ' pick' : ''}${land.has(c.id) ? ' new' : ''}`, 'data-clip': c.id, style: { left: `${c.start * ppb}px`, width: `${w}px`, '--c': t.color }, onpointerdown: (e) => clipDown(e, c), ondblclick: () => { pickClip(c.id); tab = before[0] === `notes ${c.id}` ? null : 'notes'; render(); } },
     el('b', { textContent: c.name + (c.takes?.length ? ` (take ${c.take + 1} of ${c.takes.length})` : '') }));
   const cv = el('canvas'), dpr = Math.min(2, devicePixelRatio || 1), cw = Math.min(w, 8000);
   cv.width = cw * dpr; cv.height = H * dpr; cv.style.width = `${cw}px`; cv.style.height = `${H}px`;
@@ -212,7 +218,8 @@ function playhead() {
   const p = nowPos(), h = $('head'); if (h) h.style.left = `${HEAD + p * ppb}px`;
   const b = Math.floor(p / bar() + 1e-6); $('where').textContent = live.counting ? 'Ready' : `${b + 1}.${Math.floor((p - b * bar()) * song.timeSig[1] / 4 + 1e-6) + 1}`;
   const L = song.loop, end = Math.max(bar(), song.clips.reduce((m, c) => Math.max(m, c.start + c.length), 0));
-  phase(live.playing ? (L.on && p < L.end ? (p - L.start) / (L.end - L.start) : p / end) : 0.32);
+  phase(live.playing ? (L.on && p >= L.start && p < L.end ? (p - L.start) / (L.end - L.start) : p / end) : 0.32);
+  if (libraryOpen()) { const a = document.querySelector('.card.playing .at'); if (a) a.style.left = `calc(12px + (100% - 24px) * ${clamp(p / end, 0, 1)})`; }
   const cur = $('cursor'), c = clip && C(clip);
   if (cur && c) { const x = p - c.start; cur.hidden = x < 0 || x >= c.length; cur.style.left = `${(x % c.loopLen) * rppb}px`; }
 }
@@ -220,21 +227,33 @@ function follow() {
   requestAnimationFrame(follow);
   if (!song || !live.playing) return;
   playhead();
-  const sc = $('scroll'), x = nowPos() * ppb; if (!dragging && (x - sc.scrollLeft > sc.clientWidth - HEAD - 30 || x < sc.scrollLeft)) sc.scrollLeft = Math.max(0, x - 40);
+  const sc = $('scroll'), x = nowPos() * ppb, half = (sc.clientWidth - HEAD) / 2, ahead = x - sc.scrollLeft - half, t = performance.now();
+  if (dragging || holding || t < roaming || ahead <= 0) gap = null;
+  if (dragging || holding || t < roaming) return;
+  // From the middle on, the timeline moves and the playhead stays, so what comes next is in view. A short way there is a glide.
+  if (x < sc.scrollLeft) sc.scrollLeft = x < half ? 0 : x - 40;
+  else if (ahead > 0) { gap = ahead > half ? 0 : gap === null ? ahead : gap * Math.exp((glided - t) / 120); sc.scrollLeft = Math.max(sc.scrollLeft, x - half - gap); }
+  glided = t;
 }
+let gap = null, glided = 0;
+// It waits while something is being dragged, and for a moment after the user scrolled to look elsewhere.
+let holding = false, roaming = 0;
+const roam = () => { roaming = performance.now() + 3000; };
+$('scroll').addEventListener('pointerdown', (e) => { holding = true; addEventListener('pointerup', () => { holding = false; if (e.target === $('scroll')) roam(); }, { once: true }); }, true);
+addEventListener('pointercancel', () => { holding = false; });
+$('scroll').addEventListener('wheel', (e) => { if (!e.ctrlKey && (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))) roam(); }, { passive: true });
 function transport() {
   $('icon').setAttribute('d', live.playing ? 'M-6-6H6V6H-6Z' : 'M-6-9L10 0L-6 9Z'); $('play').setAttribute('aria-label', live.playing ? 'Stop' : 'Play');
-  $('rec').classList.toggle('on', live.recording); document.body.classList.toggle('recording', live.recording);
+  $('start').disabled = live.recording; $('rec').classList.toggle('on', live.recording); document.body.classList.toggle('recording', live.recording);
   if (!live.recording) document.querySelectorAll('.ghost').forEach((g) => g.remove());
-  playhead(); showLive();
+  playhead(); showLive(); nowOn();
 }
 const width = (x) => clamp((20 * Math.log10(x + 1e-5) + 48) / 48, 0, 1);
 function levels(m) {
-  for (const [id, l, sq] of m.levels) {
+  for (const [id, l, sq] of [...m.levels, ['master', ...m.master]]) {
     const i = document.querySelector(`[data-m="${id}"]`); if (i) { const v = Math.max(width(l), (i.v || 0) * 0.86); i.v = v; i.style.transform = `scaleX(${v})`; }
     if (id === track) { const g = $('gr'); if (g) g.style.transform = `scaleX(${clamp(sq / 18, 0, 1)})`; }
   }
-  if (track === 'master') { const g = $('gr'); if (g) g.style.transform = `scaleX(${clamp(m.master[1] / 18, 0, 1)})`; }
 }
 
 // ---- Timeline editing
@@ -316,8 +335,10 @@ function rulerDown(e) {
   if (e.button) return;
   const node = e.currentTarget, from = beatAt(e, node); let L = null;
   drag(e, (v) => { const a = snapTo(from, bar()), b = snapTo(beatAt(v, node), bar()); L = [Math.min(a, b), Math.max(a, b, Math.min(a, b) + bar())]; const br = node.querySelector('.brace'); br.style.left = `${L[0] * ppb}px`; br.style.width = `${(L[1] - L[0]) * ppb}px`; br.classList.add('on'); },
-    (v, moved) => { if (moved && L) cmd('set_loop', { on: true, start: L[0], end: L[1] }); else seekTo(snapTo(from, step(v))); });
+    (v, moved) => { if (moved && L) loopBars(...L); else seekTo(snapTo(from, step(v))); });
 }
+// Marking bars to repeat brings the cursor to them. Anywhere before them, the song plays into the loop.
+function loopBars(start, end) { cmd('set_loop', { on: true, start, end }); if (!live.playing && (live.pos < start || live.pos >= end)) seekTo(start); }
 function seekTo(to) { cmd('seek', { to }); if (!live.playing) { live.pos = to; playhead(); } }
 
 // ---- Copy and paste. Paste lands at the cursor; if that has not moved since, right after the last one, so pasting again builds a row.
@@ -378,7 +399,7 @@ function clipTools() {
   if (sel || many) {
     const x = sel && barsOf(), last = sel && x.from_bar + x.bars - 1, names = sel?.tracks.map((t) => T(t).name), on = sel && (names.length === song.tracks.length && names.length > 1 ? 'every track' : names.length > 2 ? `${names.length} tracks` : names.join(' and '));
     const what = sel ? `${x.bars === 1 ? `Bar ${x.from_bar}` : `Bars ${x.from_bar} to ${last}`} on ${on}` : `${clips.size} blocks`;
-    if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => cmd('set_loop', { on: true, start: sel.from, end: sel.to }))] : []), b('Duplicate', 'Ctrl+D', duplicate), ...(sel?.tracks.length > 1 ? [b('Group tracks', 'Mix these tracks together (Ctrl+G)', makeGroup)] : []), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
+    if (!tab) n.replaceChildren(el('span', { textContent: what }), ...(sel ? [b('Loop', 'Repeat these bars', () => loopBars(sel.from, sel.to))] : []), b('Duplicate', 'Ctrl+D', duplicate), ...(sel?.tracks.length > 1 ? [b('Group tracks', 'Mix these tracks together (Ctrl+G)', makeGroup)] : []), b('Copy', 'Ctrl+C', () => copyPicked(false)), b('Delete', 'Delete', removePicked),
       b('Ask your agent', 'Copy a request about just this', () => copy(sel ? `In Levalune, take the bars I selected (${x.from_bar} to ${last} on ${names.join(', ')}) and ` : `In Levalune, take the clips I selected (${[...clips].join(', ')}) and `)));
     if (!c) return [];
   }
@@ -393,11 +414,14 @@ function clipTools() {
 function split() { const c = C(clip); if (!c) return; const at = Math.round(live.pos * 4) / 4; if (at > c.start && at < c.start + c.length) cmd('split_clip', { clip, at }); else toast('Move the playhead inside the clip first, then split.'); }
 
 // ---- Drawer: notes and sound
+// What opens the drawer also closes it again.
+const shown = () => $('drawer').hidden ? '' : `${tab} ${tab === 'notes' ? clip : track}`;
+function openTab(name, id = track) { const again = shown() === `${name} ${name === 'notes' ? clip : id}`; if (!again) track = id; tab = again ? null : name; render(); }
 function drawer() {
   const c = clip && C(clip), t = T(track), g = G(track), open = tab === 'notes' ? !!c : tab === 'sound' && (t || g || track === 'master');
-  $('drawer').hidden = !open; if (!open) return;
+  $('drawer').hidden = !open; $('whole')?.classList.toggle('on', shown() === 'sound master'); if (!open) return;
   for (const b of document.querySelectorAll('[data-tab]')) { b.classList.toggle('on', b.dataset.tab === tab); b.disabled = b.dataset.tab === 'notes' && !c; }
-  $('what').textContent = tab === 'notes' ? `${c.name}, ${T(c.track).name}` : t ? t.name : g ? `${g.name}, ${members(g).length} tracks together` : 'Whole song';
+  $('what').textContent = tab === 'notes' ? `${c.name}, ${T(c.track).name}` : t ? t.name : g ? `${g.name}, ${members(g).length} tracks together` : 'Master';
   tab === 'notes' ? roll(c) : desk(t, g);
 }
 function rowsFor(t) { return kind(t).drums ? S.drums.map((d) => d.p).sort((a, b) => b - a) : Array.from({ length: 85 }, (_, i) => 108 - i); }
@@ -471,18 +495,18 @@ function desk(t, g) {
   const parts = [];
   if (t) parts.push(el('section', {}, el('h2', { textContent: 'Track' }),
     el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: `${kind(t).label} ▾`, title: 'Change instrument', onclick: (e) => instruments(e.currentTarget, (id) => cmd('update_track', { track: t.id, instrument: id })) }), el('button', { className: t.locked ? 'on' : '', textContent: t.locked ? 'Locked' : 'Lock', title: 'Keep agents from changing this track', onclick: () => cmd('update_track', { track: t.id, locked: !t.locked }) }), el('button', { textContent: 'Delete track', onclick: () => cmd('delete_track', { track: t.id }) })),
-    knob('Volume', -60, 6, 0.5, t.volume, dB, (v) => send({ volume: v }, 'v'), -6), knob('Left / right', -1, 1, 0.02, t.pan, (x) => Math.abs(x) < 0.01 ? 'Centre' : `${Math.round(Math.abs(x) * 100)}% ${x < 0 ? 'L' : 'R'}`, (v) => send({ pan: v }, 'p'), 0), knob('Reverb', 0, 1, 0.01, t.reverb, pct, (v) => send({ reverb: v }, 'r'), 0.12), knob('Echo', 0, 1, 0.01, t.delay, pct, (v) => send({ delay: v }, 'd'), 0),
+    knob('Volume', -60, 6, 0.5, t.volume, dB, (v) => send({ volume: v }, 'v'), -6), knob('Left / right', -1, 1, 0.02, t.pan, side, (v) => send({ pan: v }, 'p'), 0), knob('Reverb', 0, 1, 0.01, t.reverb, pct, (v) => send({ reverb: v }, 'r'), 0.12), knob('Echo', 0, 1, 0.01, t.delay, pct, (v) => send({ delay: v }, 'd'), 0),
     el('label', { className: 'knob' }, 'Group', el('select', { title: 'Mix this track together with others', onchange: async (e) => { const v = e.target.value; if (v === 'new') { const d = await cmd('group_tracks', { tracks: [t.id] }); if (d) { choose(d.id); render(); } } else cmd('update_track', { track: t.id, group: v }); } }, new Option('None', ''), ...song.groups.map((x) => new Option(x.name, x.id, false, x.id === t.group)), new Option('New group', 'new')))));
   if (t) {
     // Moving any of these turns the instrument into one of the track's own.
     const own = kind(t).recipe || {}, made = own.layers || [], make = (k) => (v) => slide('make_instrument', { track: t.id, [k]: v }, `made-${k}-${stamp}`), named = (l) => l.drums?.length ? l.drums.map((d) => d[0].toUpperCase() + d.slice(1).replace(/(tom|hat)$/, ' $1').trim()).join(', ') : l.synth ? 'Synth' : inst(l.sound).label;
     const layers = made.map((l) => ({ ...l })), layer = (i) => (v) => { layers[i].volume = v; slide('make_instrument', { track: t.id, layers }, `made-layers-${stamp}`); };
-    parts.push(el('section', {}, el('h2', {}, 'Sound', el('button', { textContent: 'Save', title: 'Keep this sound in My instruments, for every song', onclick: async () => { const d = await cmd('save_instrument', { track: t.id }); if (d) toast(`${d.text.split('. ')[0]}.`); } })),
+    parts.push(el('section', {}, el('h2', {}, 'Sound', el('button', { textContent: 'Save', title: 'Keep this sound in My instruments, for every project', onclick: async () => { const d = await cmd('save_instrument', { track: t.id }); if (d) toast(`${d.text.split('. ')[0]}.`); } })),
       ...(layers.length > 1 ? layers.map((l, i) => knob(named(l), -60, 12, 0.5, l.volume, dB, layer(i), made[i].volume)) : []),
       ...[['wobble', 'Wobble'], ['drive', 'Drive'], ['amp', 'Guitar amp'], ['crush', 'Grit'], ['noise', 'Hiss'], ['chorus', 'Chorus']].map(([k, n]) => knob(n, 0, 1, 0.01, own[k] || 0, pct, make(k), 0))));
   }
-  if (g) parts.push(el('section', {}, el('h2', { textContent: 'Group' }), el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: 'Ungroup', title: 'Its tracks stay; the volume, EQ and compression here go', onclick: () => cmd('ungroup', { group: g.id }) })), knob('Volume', -60, 6, 0.5, g.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
-  else if (!t) parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0)));
+  if (g) parts.push(el('section', {}, el('h2', { textContent: 'Group' }), el('div', { style: { display: 'flex', gap: '6px', 'margin-bottom': '8px' } }, el('button', { textContent: 'Ungroup', title: 'Its tracks stay; the volume, EQ and compression here go', onclick: () => cmd('ungroup', { group: g.id }) })), knob('Volume', -60, 6, 0.5, g.volume, dB, (v) => send({ volume: v }, 'v'), 0), knob('Left / right', -1, 1, 0.02, g.pan || 0, side, (v) => send({ pan: v }, 'p'), 0)));
+  else if (!t) parts.push(el('section', {}, el('h2', { textContent: 'Output' }), knob('Volume', -60, 6, 0.5, target.volume, dB, (v) => send({ volume: v }, 'v'), 0), knob('Left / right', -1, 1, 0.02, target.pan || 0, side, (v) => send({ pan: v }, 'p'), 0)));
   parts.push(el('section', {}, el('h2', {}, 'EQ', sw(eq.on, () => cmd(name, { ...who, eq: { on: !eq.on } }))), curve, knob('Low', -18, 18, 0.5, eq.low, dB, sEq('low'), 0), knob('Middle', -18, 18, 0.5, eq.mid, dB, sEq('mid'), 0), knob('Middle at', 100, 8000, 50, eq.midFreq, hz, sEq('midFreq'), 1000), knob('High', -18, 18, 0.5, eq.high, dB, sEq('high'), 0),
     // Cuts move in octaves, the way ears hear them.
     knob('Low cut', Math.log2(20), Math.log2(2000), 0.05, Math.log2(eq.lowCut), (x) => x < 4.35 ? 'Off' : hz(2 ** x), (x) => sEq('lowCut')(x < 4.35 ? 20 : Math.round(2 ** x)), Math.log2(20)), knob('High cut', Math.log2(200), Math.log2(20000), 0.05, Math.log2(eq.highCut), (x) => x > 14.25 ? 'Off' : hz(2 ** x), (x) => sEq('highCut')(x > 14.25 ? 20000 : Math.round(2 ** x)), Math.log2(20000))));
@@ -506,19 +530,24 @@ const DRUMKEYS = [36, 37, 38, 39, 42, 46, 41, 45, 48, 49, 51, 54, 56, 70];
 $('keys').addEventListener('pointerdown', (e) => { const go = (v) => { const n = document.elementFromPoint(v.clientX, v.clientY)?.closest?.('#keys [data-p]'); const p = n ? +n.dataset.p : null; if (p !== downNow.get('mouse')) { lift('mouse'); if (p != null) press('mouse', p); } }; go(e); const up = () => { lift('mouse'); removeEventListener('pointermove', go); removeEventListener('pointerup', up); }; addEventListener('pointermove', go); addEventListener('pointerup', up); });
 const typing = (e) => e.target.matches?.('textarea, select, input:not([type=range])');
 addEventListener('keydown', (e) => {
+  if ($('sure').open) return; // the question has its own keys
+  if (e.key === 'Escape' && libraryOpen() && !$('menu').matches(':popover-open')) return library(false);
   if (e.key === 'Escape') { e.target.blur?.(); if (song && !typing(e) && !$('menu').matches(':popover-open')) pickClip(null); return; }
   if (typing(e) || !song) return;
+  if (libraryOpen() && e.key !== ' ' && e.key !== 'Home') return; // the timeline is out of sight, so leave it alone
   const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
   if (mod && 'cx'.includes(k) && String(getSelection())) return; // text is selected: let the system copy that
   if (mod) { const f = { c: () => copyPicked(false), x: () => copyPicked(true), v: paste, z: () => cmd(e.shiftKey ? 'redo' : 'undo'), y: () => cmd('redo'), d: duplicate, g: makeGroup, e: split, a: () => { const c = C(clip); if (tab === 'notes' && c) { picked = new Set(c.notes.keys()); mark(); } else if (song.clips.length) markRange(0, Math.ceil(song.clips.reduce((m, x) => Math.max(m, x.start + x.length), 0) / bar() - 0.01) * bar(), song.tracks.map((t) => t.id)); } }[k]; if (f) { e.preventDefault(); if (!e.repeat || 'zyv'.includes(k)) f(); } return; }
   if (e.repeat) { if (k === ' ' || KEYS.includes(k)) e.preventDefault(); return; }
-  if (k === ' ') { e.preventDefault(); toggle(); } else if (k === 'r') record(); else if (k === 'h' && !settings.keys) hum(); else if (k === 'q') cmd('set_loop', { on: !song.loop.on });
+  if (k === ' ') { e.preventDefault(); toggle(); } else if (k === 'home') { e.preventDefault(); toStart(); } else if (k === 'r') record(); else if (k === 'h' && !settings.keys) hum(); else if (k === 'q') cmd('set_loop', { on: !song.loop.on });
   else if (settings.keys && (k === 'z' || k === 'x')) { octave = clamp(octave + (k === 'x' ? 1 : -1), 1, 7); buildKeys(); showLive(); }
   else if (k === 'delete' || k === 'backspace') { const c = C(clip); if (c && tab === 'notes' && picked.size) { const left = c.notes.filter((_, i) => !picked.has(i)); picked.clear(); saveNotes(c, left); } else removePicked(); }
   else if (settings.keys && KEYS.includes(k)) { e.preventDefault(); const i = KEYS.indexOf(k), d = T(S.armed) && kind(T(S.armed)).drums; if (d) { if (DRUMKEYS[i]) press(e.code, DRUMKEYS[i]); } else press(e.code, 12 * (octave + 1) + i); }
 });
 addEventListener('keyup', (e) => lift(e.code));
 addEventListener('blur', () => [...downNow.keys()].forEach(lift));
+// While the song plays, it carries on from the first bar.
+function toStart() { if (live.recording) return; roaming = 0; seekTo(0); if (!live.playing) $('scroll').scrollLeft = 0; }
 function toggle() { live.playing ? cmd('stop') : cmd('play'); }
 function record() { if (live.recording) return cmd('stop'); if (!S.armed) return toast('Add an instrument first, then record.'); recStart = Math.floor(live.pos / bar() + 1e-6) * bar(); fresh = []; cmd('record'); }
 // Hums go on the selected track, or on a new piano if that one is for drums.
@@ -547,7 +576,20 @@ const settingsOpen = () => $('menu').matches(':popover-open') && !!$('menu').que
 function showStatus() { const a = S.audio || {}; $('status').textContent = a.error ? `No sound: ${a.error}` : a.device ? `Sound: ${plainName(a)}, ${a.ms.toFixed(0)} ms` : 'Starting sound…'; $('status').title = a.device ? a.bluetooth ? `Playing through ${a.device}. Being wireless, it plays at least ${a.ms.toFixed(0)} ms late. Click to change.` : `Playing through ${a.device}, ${a.ms.toFixed(1)} ms from key to speaker. Click to change.` : 'Sound output'; }
 
 // ---- Menus
-function menu(anchor, ...kids) { const m = $('menu'); m.replaceChildren(...kids.flat()); m.showPopover(); const r = anchor.getBoundingClientRect(), b = m.getBoundingClientRect(); m.style.left = `${clamp(r.left, 8, innerWidth - b.width - 8)}px`; m.style.top = `${r.bottom + b.height + 8 > innerHeight ? Math.max(8, r.top - b.height - 4) : r.bottom + 4}px`; }
+// Pressing outside a menu closes it before the click arrives, so what was open is noted first. Then the button that opened a menu also closes it.
+let from = null, pressed = null, menuWas = false;
+const nameOf = (b) => b.id || b.textContent, openFrom = () => $('menu').matches(':popover-open') ? from : null;
+document.addEventListener('pointerdown', () => { pressed = openFrom(); menuWas = $('menu').matches(':popover-open'); }, true);
+document.addEventListener('click', (e) => { const b = e.target.closest?.('button'), was = e.detail ? pressed : openFrom(); pressed = null; if (b && was === nameOf(b) && !$('menu').contains(b)) { e.stopPropagation(); shut(); } else if (menuWas && e.detail && e.target.closest?.('.card')) e.stopPropagation(); menuWas = false; }, true); // closing a menu is not a click on the card below it
+const unmark = () => document.querySelectorAll('button.open').forEach((b) => { b.classList.remove('open'); b.setAttribute('aria-expanded', false); });
+$('menu').addEventListener('toggle', (e) => { if (e.newState === 'closed') unmark(); });
+function menu(anchor, ...kids) { from = nameOf(anchor); unmark(); anchor.classList.add('open'); anchor.setAttribute('aria-expanded', true); $('menu').style.minWidth = ''; popUp(anchor.getBoundingClientRect(), kids.flat()); }
+// Above or below what it belongs to, never over it, however long the list gets.
+function popUp(r, kids) {
+  const m = $('menu'); m.replaceChildren(...kids.filter(Boolean)); m.style.maxHeight = ''; m.showPopover();
+  const b = m.getBoundingClientRect(), under = innerHeight - r.bottom - 12, over = r.top - 12, down = b.height <= under || under >= over;
+  Object.assign(m.style, { left: `${clamp(r.left, 8, innerWidth - b.width - 8)}px`, top: down ? `${r.bottom + 4}px` : 'auto', bottom: down ? 'auto' : `${innerHeight - r.top + 4}px`, maxHeight: `${Math.min(innerHeight * 0.7, down ? under : over)}px` });
+}
 const shut = () => $('menu').hidePopover();
 const item = (text, sub, f) => el('button', { onclick: () => { shut(); f(); } }, text, sub ? el('small', { textContent: sub }) : null);
 function instruments(anchor, f) {
@@ -558,7 +600,7 @@ function instruments(anchor, f) {
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length) { const hits = S.instruments.filter((i) => { const t = `${i.label} ${i.family || ''} ${i.about || ''} ${i.pack || ''}`.toLowerCase(); return words.every((w) => t.includes(w)); }).slice(0, 60); return list.replaceChildren(...(hits.length ? hits.map((i) => row(i, i.pack ? `Recorded, ${i.family}` : i.about.split(';')[0])) : [el('p', { textContent: 'Nothing by that name.' })])); }
     const mine = S.instruments.filter((i) => i.mine);
-    list.replaceChildren(...(mine.length ? [el('h3', { textContent: 'My instruments' }), ...mine.map((i) => el('div', { className: 'version' }, row(i), el('button', { className: 'x', textContent: 'Remove', title: 'Songs that use it keep their own copy', onclick: async () => { if (await cmd('forget_instrument', { name: i.label })) instruments(anchor, f); } }))), el('h3', { textContent: 'Built in' })] : []), ...S.instruments.filter((i) => !i.pack && !i.mine).map((i) => row(i, i.about.split(';')[0])), ...packs.flatMap((p) => { const all = S.instruments.filter((i) => i.pack === p && (i.drums || i.id.split(':')[1] === '0')), fam = [...new Set(all.map((i) => i.family))]; return [el('h3', { textContent: `Recorded: ${p}` }), ...fam.map((n) => group(n, all.filter((i) => i.family === n)))]; }), el('h3', { textContent: 'More sounds' }), item('Add a sound pack', 'Any SoundFont file, ending in .sf2', () => $('pack').click()));
+    list.replaceChildren(...(mine.length ? [el('h3', { textContent: 'My instruments' }), ...mine.map((i) => el('div', { className: 'version' }, row(i), el('button', { className: 'x', textContent: 'Remove', title: 'Projects that use it keep their own copy', onclick: async () => { if (await cmd('forget_instrument', { name: i.label })) instruments(anchor, f); } }))), el('h3', { textContent: 'Built in' })] : []), ...S.instruments.filter((i) => !i.pack && !i.mine).map((i) => row(i, i.about.split(';')[0])), ...packs.flatMap((p) => { const all = S.instruments.filter((i) => i.pack === p && (i.drums || i.id.split(':')[1] === '0')), fam = [...new Set(all.map((i) => i.family))]; return [el('h3', { textContent: `Recorded: ${p}` }), ...fam.map((n) => group(n, all.filter((i) => i.family === n)))]; }), el('h3', { textContent: 'More sounds' }), item('Add a sound pack', 'Any SoundFont file, ending in .sf2', () => $('pack').click()));
   };
   fill(''); menu(anchor, find, list); find.focus();
 }
@@ -570,11 +612,71 @@ async function versionList(anchor) {
   const row = (v) => el('div', { className: `version${v.current ? ' now' : ''}` },
     el('button', { onclick: async () => { const d = await cmd('open_version', { id: v.id }); if (d) { if (d.text.includes('kept as')) toast(d.text); again(); } } }, v.name, el('small', { textContent: `${v.current ? 'Open now. ' : ''}${v.by ? `${v.by}, ` : ''}${day(v.when)}` })),
     el('button', { className: 'x', textContent: '×', title: `Delete ${v.name}`, 'aria-label': `Delete ${v.name}`, onclick: (e) => { const b = e.currentTarget; if (b.dataset.sure) return cmd('delete_version', { id: v.id }).then(again); b.dataset.sure = 1; b.textContent = 'Delete for good?'; } }));
-  menu(anchor, el('h3', { textContent: 'Save the song as it is now' }), el('div', { className: 'naming' }, name, el('button', { className: 'go', textContent: 'Save', onclick: save })), all.length ? el('h3', { textContent: 'Versions of this song' }) : el('p', { textContent: 'Save one before you try something new. Then you can switch between the two, even while the song plays.' }), all.map(row));
+  menu(anchor, el('h3', { textContent: 'Save the project as it is now' }), el('div', { className: 'naming' }, name, el('button', { className: 'go', textContent: 'Save', onclick: save })), all.length ? el('h3', { textContent: 'Versions of this project' }) : el('p', { textContent: 'Save one before you try something new. Then you can switch between the two, even while the song plays.' }), all.map(row));
 }
-async function songList(anchor) {
-  const all = await fetch('/api/songs').then((r) => r.json()).catch(() => []);
-  menu(anchor, item('New song', '', () => cmd('new_song')), all.length ? el('h3', { textContent: 'Your songs' }) : null, all.map((s) => item(s.title, `${s.tracks} track${s.tracks === 1 ? '' : 's'}, ${new Date(s.when * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`, () => cmd('open_song', { id: s.id }))));
+// ---- Projects: a card for each. A click opens and plays it with the grid still up; Open goes to its timeline.
+let shelf = [], openFile = null;
+const libraryOpen = () => !$('library').hidden;
+const clock = (x) => `${Math.floor(Math.round(x) / 60)}:${String(Math.round(x) % 60).padStart(2, '0')}`;
+async function library(on = !libraryOpen()) {
+  $('library').hidden = !on; $('songs').classList.toggle('on', on); $('songs').setAttribute('aria-expanded', on);
+  if (!on) return;
+  $('seek').value = ''; await restock(); $('cards').querySelector('.now')?.scrollIntoView({ block: 'nearest' });
+}
+async function restock() { shelf = await fetch('/api/songs').then((r) => r.json()).catch(() => []); cards(); }
+function cards() {
+  const q = $('seek').value.trim().toLowerCase(), hits = shelf.filter((p) => p.title.toLowerCase().includes(q));
+  $('cards').replaceChildren(...(hits.length ? hits.map(card) : [el('p', { textContent: shelf.length ? 'No project by that name.' : 'Nothing saved yet. Levalune saves a project by itself as soon as there is something in it.' })]));
+  nowOn();
+}
+function card(p) {
+  const facts = [p.secs ? clock(p.secs) : 'Empty', p.bpm && `${Math.round(p.bpm)} BPM`, p.key].filter(Boolean).join(', ');
+  return el('article', { className: 'card', 'data-id': p.id, onclick: (e) => { if (e.detail < 2) sample(p); }, ondblclick: () => enter(p), oncontextmenu: (e) => options(p, e) },
+    el('button', { className: 'art' }, picture(p), el('i', { className: 'at' }), el('span', { className: 'disc' })),
+    el('b', { textContent: p.title, title: `${p.tracks} track${p.tracks === 1 ? '' : 's'}` }), el('small', { textContent: facts }), el('small', { textContent: day(p.when) }),
+    el('button', { className: 'enter', textContent: 'Open', title: 'Open it on the timeline', onclick: (e) => { e.stopPropagation(); enter(p); }, ondblclick: (e) => e.stopPropagation() }));
+}
+// The whole song in small: a row for each track, a bar where it plays.
+function picture(p) {
+  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), rows = (p.rows || []).filter((r) => r[1].length), n = Math.max(rows.length, 6);
+  svg.setAttribute('viewBox', `0 0 ${p.end || 1} ${n}`); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('aria-hidden', true);
+  rows.forEach(([color, all], y) => { for (const [x, w] of all) { const r = document.createElementNS(NS, 'rect'); for (const [k, v] of Object.entries({ x, y: y + (n - rows.length) / 2 + 0.1, width: w * 0.995, height: 0.8, fill: color })) r.setAttribute(k, v); svg.append(r); } });
+  return svg;
+}
+const load = async (p) => openFile === p.id || !!await cmd('open_song', { id: p.id });
+async function sample(p) {
+  if (live.recording) return toast('Stop recording first.');
+  if (openFile === p.id && live.playing) return cmd('stop');
+  if (await load(p) && p.secs) cmd('play', { from: 0 });
+}
+async function enter(p) { if (live.recording) return toast('Stop recording first.'); if (await load(p)) library(false); }
+// What a right click on a card offers.
+function options(p, e) {
+  from = null; unmark();
+  const on = openFile === p.id && live.playing, del = item('Delete…', '', () => bin(p)); del.classList.add('bad');
+  // The keyboard's menu key has no place of its own, so the card's is used.
+  const r = e.currentTarget.getBoundingClientRect(), [x, y] = e.clientX || e.clientY ? [e.clientX, e.clientY] : [r.left + 20, r.top + 20];
+  $('menu').style.minWidth = '150px'; popUp(new DOMRect(x, y - 4, 0, 4), [item(on ? 'Stop' : 'Play', '', () => sample(p)), item('Open', '', () => enter(p)), del]);
+}
+// Asks before something that matters. Resolves to whether the user said yes.
+function sure(head, text, yes) {
+  const d = $('sure'), [h, t, b] = ['h2', 'p', '.bad'].map((q) => d.querySelector(q));
+  h.textContent = head; t.textContent = text; b.textContent = yes; d.returnValue = ''; d.showModal();
+  return new Promise((done) => d.addEventListener('close', () => done(d.returnValue === 'yes'), { once: true }));
+}
+async function bin(p) {
+  if (live.recording) return toast('Stop recording first.');
+  if (!await sure(`Delete “${p.title}”?`, 'It moves to the Recycle Bin, with its saved versions and undo steps.', 'Delete')) return;
+  if (await cmd('delete_song', { id: p.id })) { toast(`Deleted ${p.title}.`); await restock(); }
+}
+// Marks the open project, and whether it plays.
+function nowOn() {
+  if (!libraryOpen() || !song) return;
+  for (const c of $('cards').children) {
+    const now = c.dataset.id === openFile, on = now && live.playing, b = c.querySelector('b'); if (!b) continue;
+    c.classList.toggle('now', now); c.classList.toggle('playing', on); if (now) b.textContent = song.title;
+    const a = c.querySelector('.art'); a.setAttribute('aria-label', `${on ? 'Stop' : 'Play'} ${b.textContent}`); a.title = on ? 'Stop' : 'Play';
+  }
 }
 async function exportAs(what, more = {}) { if (what === 'wav') toast(more.parts ? 'Making the WAV files…' : 'Making the WAV…'); const r = await post('/api/export', { what, ...more, reveal: true }); if (r) toast(r.files > 1 ? `Saved ${r.files} files` : `Saved ${r.name}`); }
 // What was chosen last time stays chosen until the window closes.
@@ -618,9 +720,9 @@ let told = '';
 function tellSelection() { const m = { track: track === 'master' ? null : track, clip, clips: sel ? [] : [...clips], range: sel ? [sel.from, sel.to] : null, tracks: sel ? sel.tracks : [] }, now = JSON.stringify(m); if (now !== told && ws?.readyState === 1) { told = now; wire({ t: 'select', ...m }); } }
 
 // ---- Wiring
-$('play').onclick = toggle; $('rec').onclick = record; $('hum').onclick = hum; $('versions').onclick = (e) => versionList(e.currentTarget); $('loop').onclick = () => cmd('set_loop', { on: !song.loop.on }); $('undo').onclick = () => cmd('undo'); $('redo').onclick = () => cmd('redo');
+$('play').onclick = toggle; $('start').onclick = toStart; $('rec').onclick = record; $('hum').onclick = hum; $('versions').onclick = (e) => versionList(e.currentTarget); $('loop').onclick = () => cmd('set_loop', { on: !song.loop.on }); $('undo').onclick = () => cmd('undo'); $('redo').onclick = () => cmd('redo');
 for (const [id, k, f] of [['title', 'title', String], ['bpm', 'bpm', Number], ['sig', 'time_signature', String]]) { $(id).addEventListener('change', (e) => cmd('set_song', { [k]: f(e.target.value) }).then(() => render())); $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); }); }
-$('piano').onclick = () => { $('piano').blur(); cmd('settings', { keys: !settings.keys }); }; $('songs').onclick = (e) => songList(e.currentTarget); $('setup').onclick = (e) => settingsMenu(e.currentTarget); $('status').onclick = (e) => settingsMenu(e.currentTarget);
+$('piano').onclick = () => { $('piano').blur(); cmd('settings', { keys: !settings.keys }); }; $('songs').onclick = () => library(); $('leave').onclick = () => library(false); $('seek').oninput = cards; $('fresh').onclick = async () => { if (live.recording) return toast('Stop recording first.'); if (await cmd('new_song')) library(false); }; $('setup').onclick = (e) => settingsMenu(e.currentTarget); $('status').onclick = (e) => settingsMenu(e.currentTarget);
 $('export').onclick = (e) => exportMenu(e.currentTarget);
 $('import').onclick = () => $('file').click();
 const bring = async (f) => {
@@ -628,11 +730,13 @@ const bring = async (f) => {
   if (f) { const r = await post('/api/import', await f.arrayBuffer()); if (r) toast(r.text); } };
 $('pack').onchange = (e) => { bring(e.target.files[0]); e.target.value = ''; };
 $('file').onchange = (e) => { bring(e.target.files[0]); e.target.value = ''; };
-addEventListener('dragover', (e) => e.preventDefault()); addEventListener('drop', (e) => { e.preventDefault(); bring(e.dataTransfer.files[0]); });
-document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => { tab = b.dataset.tab; render(); }; }); $('shut').onclick = () => { tab = null; render(); };
+addEventListener('contextmenu', (e) => e.preventDefault()); addEventListener('dragover', (e) => e.preventDefault()); addEventListener('drop', (e) => { e.preventDefault(); bring(e.dataTransfer.files[0]); });
+document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => openTab(b.dataset.tab); }); $('shut').onclick = () => { tab = null; render(); };
 $('scroll').addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - $('scroll').getBoundingClientRect().left - HEAD); } }, { passive: false });
 $('grid').addEventListener('pointerdown', (e) => { const lane = [...document.querySelectorAll('.lane')].at(-1); if (e.button || !lane || !['grid', 'add'].some((n) => e.target.id === n || e.target.className === n)) return; pickClip(null); sweep(e, lane, song.tracks.length - 1, () => {}); });
-$('grid').addEventListener('dblclick', (e) => { const h = e.target.closest('.head'); if (h?.closest('.track, .bus') && !e.target.closest('input, button')) { tab = 'sound'; render(); } });
+// The first click of a double-click already selects, so remember what the drawer showed before it.
+let before = []; $('grid').addEventListener('pointerdown', () => { before = [before[1], shown()]; }, true);
+$('grid').addEventListener('dblclick', (e) => { const r = e.target.closest('.head')?.closest('.track, .bus'); if (r && !e.target.closest('input, button')) { tab = before[0] === `sound ${r.dataset.id}` ? null : 'sound'; render(); } });
 addEventListener('resize', render);
 $('starters').append(...[['piano', 'Piano'], ['guitar', 'Guitar'], ['pad', 'Pad'], ['bass', 'Bass guitar'], ['kit808', '808 drums'], ['kitrock', 'Rock drums']].map(([id, n]) => el('button', { textContent: n, onclick: () => cmd('add_track', { instrument: id }) })), el('button', { textContent: 'More instruments', onclick: (e) => instruments(e.currentTarget, (id) => cmd('add_track', { instrument: id })) }), el('button', { textContent: 'Hum a tune', onclick: hum }), el('button', { textContent: 'Import MIDI', onclick: () => $('file').click() }));
 buildKeys(); connect(); follow();

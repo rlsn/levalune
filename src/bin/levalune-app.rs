@@ -28,6 +28,24 @@ fn documents() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn documents() -> Option<PathBuf> { None }
 
+#[cfg(windows)]
+fn recycle(all: &[PathBuf]) -> Result<(), String> {
+    use windows::{Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW}, core::PCWSTR};
+    use std::os::windows::ffi::OsStrExt;
+    // Windows wants whole paths, each ending in a zero, and one more zero at the end. It does not take the long form, \\?\D:\, that Rust makes.
+    let mut names = vec![];
+    for p in all {
+        let p = std::path::absolute(p).map_err(|e| e.to_string())?;
+        let plain = p.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\").map(|s| PathBuf::from(format!(r"\\{s}"))).or_else(|| s.strip_prefix(r"\\?\").map(PathBuf::from))).unwrap_or(p);
+        names.extend(plain.as_os_str().encode_wide()); names.push(0);
+    }
+    names.push(0);
+    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(names.as_ptr()), fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16, ..Default::default() };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 || op.fAnyOperationsAborted.as_bool() { return Err(format!("Windows could not move the project to the Recycle Bin (error {code}). Is one of its files open somewhere?")); }
+    Ok(())
+}
+
 /// Says what went wrong before giving up: this program has no console to print to.
 fn fail(headless: bool, why: String) -> ! {
     eprintln!("{why}");
@@ -57,6 +75,8 @@ fn main() {
     // Already open: bring that one forward instead of starting a second.
     if link::running() { if !background { let _ = link::post("/api/show", &serde_json::json!({})); } return; }
     let app = App::new(songs());
+    #[cfg(windows)]
+    let _ = app.bin.set(recycle);
     let url = format!("http://127.0.0.1:{port}/");
     let events = EventLoopBuilder::<()>::with_user_event().build();
     if !headless {

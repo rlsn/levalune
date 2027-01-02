@@ -43,7 +43,7 @@ fn order(s: &Song) -> String { s.tracks.iter().map(|t| format!("{}{}", t.id, t.g
     let mut s = run(&three(), &[("group_tracks", json!({ "tracks": ["t1", "t3"] })), ("update_track", json!({ "track": "t3", "locked": true }))]);
     for (n, a) in [("update_group", json!({ "group": "g7", "volume": -9 })), ("ungroup", json!({ "group": "g7" })), ("group_tracks", json!({ "tracks": ["t3", "t5"] })), ("automate", json!({ "track": "g7", "setting": "volume", "points": "1 0; 2 -6" }))] { assert!(s.run(n, &a, By::Ai).unwrap_err().contains("locked"), "{n}"); }
     assert!(s.run("group_tracks", &json!({ "tracks": [] }), By::Ai).is_err() && s.run("update_group", &json!({ "group": "Brass" }), By::Ai).unwrap_err().contains("Group 1"));
-    assert!(s.run("automate", &json!({ "track": "g7", "setting": "pan", "points": "1 0; 2 1" }), By::User).unwrap_err().contains("groups"));
+    assert!(s.run("automate", &json!({ "track": "g7", "setting": "reverb", "points": "1 0; 2 1" }), By::User).unwrap_err().contains("groups"));
 }
 #[test] fn an_untouched_group_changes_nothing_and_its_fader_moves_everything() {
     let s = three(); let plain = play(&s);
@@ -114,4 +114,43 @@ fn order(s: &Song) -> String { s.tracks.iter().map(|t| format!("{}{}", t.id, t.g
     let midi = t("export", json!({ "what": "midi", "track": "Backing" })).unwrap();
     assert_eq!(levalune::midi::parse(&std::fs::read(midi.strip_prefix("Saved ").unwrap().trim()).unwrap()).unwrap().tracks.len(), 2);
     let _ = std::fs::remove_dir_all(&d);
+}
+#[test] fn groups_and_the_song_can_lean_to_one_side() {
+    // One part far left, one in the middle, no room around them.
+    let base = |more: &[(&str, Value)]| {
+        let mut s = Song::new("t"); s.master.comp.on = false;
+        let plain = json!({ "layers": [{ "synth": { "saw": 0, "sine": 1, "sustain": 1 } }] });
+        for (name, pan, notes) in [("Left", -1.0, "0 8 A3"), ("Middle", 0.0, "0 8 A4")] {
+            let mut m = plain.clone(); m["name"] = json!(name);
+            for (n, a) in [("make_instrument", m), ("update_track", json!({ "track": name, "pan": pan, "reverb": 0, "volume": -12 })), ("write_clip", json!({ "track": name, "start_bar": 1, "bars": 2, "notes": notes }))] { s.run(n, &a, By::User).unwrap(); }
+        }
+        s.run("group_tracks", &json!({ "tracks": ["Left", "Middle"], "name": "Both" }), By::User).unwrap();
+        for (n, a) in more { s.run(n, a, By::Ai).unwrap_or_else(|e| panic!("{n}: {e}")); }
+        s
+    };
+    let sides = |s: &Song, from: usize, to: usize| { let x = bounce(s, 0.0); [0, 1].map(|c| (x[from * 2..to * 2].chunks(2).map(|f| (f[c] * f[c]) as f64).sum::<f64>() / (to - from) as f64).sqrt()) };
+    let still = base(&[]); let [l, r] = sides(&still, 9600, 48000);
+    assert!(l > r * 1.5 && r > 1e-3, "{l} {r}");
+    for how in [("update_group", json!({ "group": "Both", "pan": 1 })), ("set_master", json!({ "pan": 1 }))] {
+        let [a, b] = sides(&base(&[how.clone()]), 9600, 48000);
+        // All of it is on the right now, the part from the far left too, and it is about as loud as it was.
+        assert!(a < b * 1e-3, "{how:?}: {a} {b}");
+        let (was, now) = ((l * l + r * r).sqrt(), (a * a + b * b).sqrt());
+        assert!((now / was).ln().abs() < 0.25, "{how:?}: {was} became {now}");
+    }
+    // Back in the middle it is the same sound to the last bit.
+    let back = base(&[("set_master", json!({ "pan": 0.5 })), ("set_master", json!({ "pan": 0 })), ("update_group", json!({ "group": "Both", "pan": 0 }))]);
+    assert!(bounce(&back, 0.0) == bounce(&still, 0.0));
+    // It can move while the song plays, and only within reach.
+    let moving = base(&[("automate", json!({ "track": "Both", "setting": "pan", "points": "1 1; 3 -1" }))]);
+    let n = bounce(&moving, 0.0).len() / 2; let ([a, b], [c, d]) = (sides(&moving, 4800, n / 8), sides(&moving, n * 7 / 8, n - 4800));
+    assert!(b > a * 3.0 && c > d * 3.0, "{a} {b} {c} {d}");
+    let mut s = base(&[("update_group", json!({ "group": "Both", "pan": -7 })), ("set_master", json!({ "pan": 0.3 }))]);
+    assert!(s.groups[0].bus.pan == -1.0 && s.describe(None).unwrap().contains("Master: pan 0.3, 0 dB"));
+    assert!(s.describe(None).unwrap().contains("0 dB, pan -1, EQ"));
+    assert!(s.run("automate", &json!({ "track": "master", "setting": "reverb", "points": "1 0; 2 1" }), By::Ai).unwrap_err().contains("pan"));
+    // Songs from before this sit in the middle.
+    let mut old = serde_json::to_value(&still).unwrap(); old["master"].as_object_mut().unwrap().remove("pan"); old["groups"][0].as_object_mut().unwrap().remove("pan");
+    let old: Song = serde_json::from_value(old).unwrap();
+    assert!(old.master.pan == 0.0 && old.groups[0].bus.pan == 0.0);
 }

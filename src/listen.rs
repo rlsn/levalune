@@ -36,7 +36,7 @@ fn alone(song: &Song, parts: &[(&str, &str, bool)], spans: &[(f64, f64)]) -> Vec
     let mut by_track: Vec<_> = each(parts, |&(id, name, drums)| {
         let mut s = song.only(id);
         // Well below the limiter, and put back afterwards.
-        (s.master.volume, s.master.eq, s.master.comp) = (-15.0, Eq::default(), Comp::default()); s.master.curves.clear();
+        (s.master.volume, s.master.pan, s.master.eq, s.master.comp) = (-15.0, 0.0, Eq::default(), Comp::default()); s.master.curves.clear();
         let audio: Vec<f32> = bounce_part(&s, from, to, 0.5).into_iter().map(|x| x * 10f32.powf(15.0 / 20.0)).collect();
         cut(song, &audio, from, spans).into_iter().map(|a| Heard { id: id.into(), name: name.into(), drums, measure: measure(a), frames: spectrum(a) }).collect::<Vec<_>>().into_iter()
     });
